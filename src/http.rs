@@ -1,0 +1,298 @@
+//! Minimal blocking HTTPS GET client built on Windows' WinHTTP, so the app
+//! needs no TLS crate and automatically honours the system proxy.
+//!
+//! Only used from worker threads; every request opens its own session which
+//! is cheap enough for the handful of requests the store UI makes.
+
+/// Performs a GET request with a timeout (seconds) and a response size cap.
+/// Returns the response body for 2xx responses.
+pub fn get(url: &str, timeout_secs: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
+    imp::get_with_headers(url, "SteamBro/1.0.7 (Steam store browser)", &[], timeout_secs, max_bytes)
+}
+
+/// Performs a GET request with custom User-Agent and extra `(name, value)` headers.
+pub fn get_with_headers(
+    url: &str,
+    user_agent: &str,
+    extra_headers: &[(&str, &str)],
+    timeout_secs: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    imp::get_with_headers(url, user_agent, extra_headers, timeout_secs, max_bytes)
+}
+
+/// Opens an `http(s)` or `steam://` URL with the user's default handler.
+pub fn open_external(url: &str) -> Result<(), String> {
+    imp::open_external(url)
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    };
+
+    struct Handle(*mut c_void);
+
+    impl Handle {
+        fn new(p: *mut c_void, what: &str) -> Result<Self, String> {
+            if p.is_null() {
+                Err(format!("{what}: {}", std::io::Error::last_os_error()))
+            } else {
+                Ok(Self(p))
+            }
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Splits `https://host[:port]/path?query` into its parts.
+    pub(crate) fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or_else(|| format!("invalid url: {url}"))?;
+        let secure = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => false,
+            other => return Err(format!("unsupported scheme {other}")),
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], rest[i..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+        // Drop any userinfo (not used by Steam endpoints).
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = if let Some(bracket_end) = authority.rfind(']') {
+            // IPv6 literal: [::1] or [::1]:443
+            let tail = &authority[bracket_end + 1..];
+            let port = match tail.strip_prefix(':') {
+                Some(p) => p.parse::<u16>().map_err(|_| format!("invalid port in {url}"))?,
+                None => {
+                    if secure {
+                        443
+                    } else {
+                        80
+                    }
+                }
+            };
+            (&authority[..=bracket_end], port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("invalid port in {url}"))?),
+                None => (authority, if secure { 443 } else { 80 }),
+            }
+        };
+        if host.is_empty() {
+            return Err(format!("missing host in {url}"));
+        }
+        Ok((secure, host.trim_matches(|c| c == '[' || c == ']').to_string(), port, path))
+    }
+
+    pub fn get_with_headers(
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        timeout_secs: u32,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let (secure, host, port, path) = parse_url(url)?;
+        let timeout_ms = timeout_secs.saturating_mul(1000).min(i32::MAX as u32) as i32;
+        unsafe {
+            let agent = wide(user_agent);
+            let session = Handle::new(
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                ),
+                "WinHttpOpen",
+            )?;
+            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, timeout_ms);
+
+            let host_w = wide(&host);
+            let connect = Handle::new(WinHttpConnect(session.0, host_w.as_ptr(), port, 0), "WinHttpConnect")?;
+
+            let verb = wide("GET");
+            let path_w = wide(&path);
+            let mut flags = 0u32;
+            if secure {
+                flags |= WINHTTP_FLAG_SECURE;
+            }
+            // NOTE: pass null referrer/accept types.
+            let request = Handle::new(
+                WinHttpOpenRequest(
+                    connect.0,
+                    verb.as_ptr(),
+                    path_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    flags,
+                ),
+                "WinHttpOpenRequest",
+            )?;
+
+            // Follow redirects (some Steam endpoints bounce through akamai).
+            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                &policy as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            let mut header_str = String::from("Accept: application/json, image/*, */*\r\n");
+            for (k, v) in extra_headers {
+                header_str.push_str(k);
+                header_str.push_str(": ");
+                header_str.push_str(v);
+                header_str.push_str("\r\n");
+            }
+            let headers = wide(&header_str);
+            if WinHttpSendRequest(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                return Err(format!("request failed: {}", std::io::Error::last_os_error()));
+            }
+            if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+                return Err(format!("no response: {}", std::io::Error::last_os_error()));
+            }
+
+            let mut status: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+            if !(200..300).contains(&status) {
+                return Err(format!("HTTP {status}"));
+            }
+
+            let mut out: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 32 * 1024];
+            loop {
+                let mut read: u32 = 0;
+                let ok = WinHttpReadData(
+                    request.0,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len() as u32,
+                    &mut read,
+                );
+                if ok == 0 {
+                    return Err(format!("read failed: {}", std::io::Error::last_os_error()));
+                }
+                if read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..read as usize]);
+                if out.len() > max_bytes {
+                    return Err("response too large".into());
+                }
+            }
+            if out.is_empty() {
+                return Err("empty response".into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// Hands a URL to the shell (default browser, or the Steam client for
+    /// `steam://` links).
+    pub fn open_external(url: &str) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        // Only pass schemes we mean to hand to the shell.
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("steam://")) {
+            return Err("refusing to open unsupported URL".into());
+        }
+        let verb = wide("open");
+        let file = wide(url);
+        unsafe {
+            // ShellExecuteW returns a value > 32 on success.
+            let result = ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+            if result as isize > 32 {
+                Ok(())
+            } else {
+                Err(format!("could not open {url}"))
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn get_with_headers(
+        _url: &str,
+        _user_agent: &str,
+        _extra_headers: &[(&str, &str)],
+        _timeout_secs: u32,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        Err("this build only supports Windows (WinHTTP)".into())
+    }
+
+    pub fn open_external(_url: &str) -> Result<(), String> {
+        Err("this build only supports Windows".into())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::imp::parse_url;
+
+    #[test]
+    fn url_parsing() {
+        let parse_url_check = parse_url;
+        assert_eq!(
+            parse_url_check("https://store.steampowered.com/api/appdetails?appids=1").unwrap(),
+            (true, "store.steampowered.com".into(), 443, "/api/appdetails?appids=1".into())
+        );
+        assert_eq!(
+            parse_url_check("http://example.com").unwrap(),
+            (false, "example.com".into(), 80, "/".into())
+        );
+        assert_eq!(
+            parse_url_check("https://example.com:8443/x").unwrap(),
+            (true, "example.com".into(), 8443, "/x".into())
+        );
+        assert!(parse_url_check("ftp://example.com").is_err());
+    }
+}

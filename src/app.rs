@@ -1,0 +1,751 @@
+//! Application state, event handling and the frame loop for SteamBro.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
+
+use crate::net::{self, Event, ImageKey, Net};
+use crate::steam::{self, DiscoverItem, GameDetail, SpotlightItem};
+use crate::steam_local;
+use crate::store;
+use crate::theme;
+use crate::ui;
+
+pub const APP_VERSION: &str = "1.0.7";
+pub const HERO_W: u32 = 1280;
+pub const CAPSULE_W: u32 = 520;
+pub const THUMB_W: u32 = 640;
+pub const SHOT_W: u32 = 1600;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum View {
+    Home,
+    Detail(u64),
+}
+
+#[derive(Clone)]
+pub enum DetailState {
+    Loading,
+    Loaded(Rc<GameDetail>),
+    NotFound,
+    Failed(String),
+}
+
+pub struct DetailEntry {
+    pub name: String,
+    pub state: DetailState,
+}
+
+impl DetailEntry {
+    fn new(name: &str) -> Self {
+        Self { name: name.to_string(), state: DetailState::Loading }
+    }
+}
+
+pub enum ImageSlot {
+    Loading,
+    Ready { id: ImageId, w: u32, h: u32 },
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Img {
+    pub id: ImageId,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LightboxItem {
+    pub url: String,
+    pub fallback: Option<String>,
+}
+
+pub struct Lightbox {
+    pub title: String,
+    pub items: Vec<LightboxItem>,
+    pub index: usize,
+}
+
+pub struct SteamBro {
+    pub state: store::State,
+    pub net: Option<Net>,
+
+    pub view: View,
+
+    // Top-left brand menu & profile modal
+    pub menu_open: bool,
+    pub folders_submenu: bool,
+    pub profile_open: bool,
+    pub steam_running: bool,
+
+    // Spotlight showcase (5 curated flagship PC games)
+    pub spotlight_items: Vec<SpotlightItem>,
+    pub spotlight_index: usize,
+    pub spotlight_loading: bool,
+    pub spotlight_seed: u64,
+
+    // Infinite Discover Games feed
+    pub feed_seq: u64,
+    pub feed_loading: bool,
+    pub feed_err: Option<String>,
+    pub feed_items: Vec<DiscoverItem>,
+    pub seen_feed_ids: HashSet<u64>,
+    pub page_queue: Vec<usize>,
+
+    // Search
+    pub query: String,
+    pub is_search_mode: bool,
+    pub search_term: String,
+    pub search_seq: u64,
+    pub search_loading: bool,
+    pub search_err: Option<String>,
+    pub search_items: Vec<DiscoverItem>,
+
+    // Game details
+    pub detail_seq: u64,
+    pub details: HashMap<u64, DetailEntry>,
+    pub detail_shot_idx: usize,
+
+    // Native window handle (for Minimize button on frameless window)
+    pub hwnd: isize,
+
+    // paws CLI state
+    pub paws_adding_appid: Option<u64>,
+    pub paws_removing_appid: Option<u64>,
+    pub paws_error: Option<String>,
+    pub paws_error_appid: Option<u64>,
+    paws_status_cache: HashMap<u64, bool>,
+    paws_status_pending: HashSet<u64>,
+
+    // Decoded images
+    pub images: HashMap<ImageKey, ImageSlot>,
+
+    // Image enlarge lightbox
+    pub lightbox: Option<Lightbox>,
+
+    // Backdrop artwork fade
+    art_last: Option<(ImageId, u32, u32)>,
+}
+
+impl SteamBro {
+    pub fn new() -> Self {
+        let state = store::State::load();
+        let mut app = Self {
+            state,
+            net: None,
+            view: View::Home,
+            menu_open: false,
+            folders_submenu: false,
+            profile_open: false,
+            steam_running: false,
+            spotlight_items: Vec::new(),
+            spotlight_index: 0,
+            spotlight_loading: false,
+            spotlight_seed: 1,
+            feed_seq: 1,
+            feed_loading: false,
+            feed_err: None,
+            feed_items: Vec::new(),
+            seen_feed_ids: HashSet::new(),
+            page_queue: Vec::new(),
+            query: String::new(),
+            is_search_mode: false,
+            search_term: String::new(),
+            search_seq: 0,
+            search_loading: false,
+            search_err: None,
+            search_items: Vec::new(),
+            detail_seq: 0,
+            details: HashMap::new(),
+            detail_shot_idx: 0,
+            hwnd: 0,
+            paws_adding_appid: None,
+            paws_removing_appid: None,
+            paws_error: None,
+            paws_error_appid: None,
+            paws_status_cache: HashMap::new(),
+            paws_status_pending: HashSet::new(),
+            images: HashMap::new(),
+            lightbox: None,
+            art_last: None,
+        };
+        app.reset_page_queue();
+        app
+    }
+
+    pub fn steam_path(&self) -> PathBuf {
+        steam_local::resolve_steam_path(self.state.steam_path.as_deref())
+    }
+
+    pub fn has_game(&self, appid: u64) -> bool {
+        self.paws_status_cache.get(&appid).copied().unwrap_or(false)
+    }
+
+    pub fn ensure_paws_status(&mut self, appid: u64) {
+        if self.paws_status_cache.contains_key(&appid) || self.paws_status_pending.contains(&appid) {
+            return;
+        }
+        if let Some(net) = &self.net {
+            self.paws_status_pending.insert(appid);
+            net::spawn_paws_check(net, appid);
+        }
+    }
+
+    pub fn refresh_paws_status(&mut self, appid: u64) {
+        self.paws_status_cache.remove(&appid);
+        self.paws_status_pending.remove(&appid);
+        self.ensure_paws_status(appid);
+    }
+
+    pub fn minimize_window(&self) {
+        steam_local::minimize_hwnd(self.hwnd);
+    }
+
+    fn reset_page_queue(&mut self) {
+        let mut pages: Vec<usize> = (0..48).map(|i| i * 25).collect();
+        net::shuffle_slice(&mut pages, self.feed_seq);
+        self.page_queue = pages;
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    pub fn return_home(&mut self) {
+        self.view = View::Home;
+        if self.is_search_mode {
+            self.is_search_mode = false;
+            self.query.clear();
+            self.search_term.clear();
+            self.search_items.clear();
+            self.search_err = None;
+            self.search_loading = false;
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        self.query.clear();
+        if self.is_search_mode || matches!(self.view, View::Detail(_)) {
+            self.return_home();
+        }
+    }
+
+    pub fn open_detail(&mut self, appid: u64, name_hint: &str) {
+        self.detail_seq += 1;
+        let seq = self.detail_seq;
+        self.detail_shot_idx = 0;
+        self.paws_error = None;
+        self.paws_error_appid = None;
+        self.refresh_paws_status(appid);
+        self.details.insert(appid, DetailEntry::new(name_hint));
+        self.view = View::Detail(appid);
+        if let Some(net) = &self.net {
+            net::spawn_detail(net, seq, appid);
+        }
+    }
+
+    pub fn retry_detail(&mut self, appid: u64) {
+        self.open_detail(appid, "");
+    }
+
+    // ------------------------------------------------------------ spotlight & discover
+
+    pub fn load_spotlight(&mut self) {
+        if self.spotlight_loading {
+            return;
+        }
+        if let Some(net) = &self.net {
+            self.spotlight_loading = true;
+            self.spotlight_seed = self.spotlight_seed.wrapping_add(1);
+            net::spawn_spotlight(net, self.spotlight_seed);
+        }
+    }
+
+    pub fn load_next_discover_batch(&mut self) {
+        if self.feed_loading {
+            return;
+        }
+        if self.page_queue.is_empty() {
+            self.reset_page_queue();
+        }
+        let Some(net) = &self.net else {
+            return;
+        };
+        self.feed_loading = true;
+        self.feed_err = None;
+        let offset = self.page_queue.remove(0);
+        net::spawn_discover_page(net, self.feed_seq, offset, self.seen_feed_ids.clone());
+    }
+
+    pub fn reshuffle_discovery(&mut self) {
+        self.feed_seq = self.feed_seq.wrapping_add(1);
+        self.feed_loading = false;
+        self.feed_err = None;
+        self.feed_items.clear();
+        self.seen_feed_ids.clear();
+        self.reset_page_queue();
+        self.load_next_discover_batch();
+    }
+
+    // ------------------------------------------------------------ search
+
+    pub fn submit_search(&mut self, raw: &str) {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            self.return_home();
+            return;
+        }
+        // Direct AppID or Steam Store URL opens the detail view immediately!
+        if let Some(appid) = steam::extract_appid_from_query(&trimmed) {
+            self.open_detail(appid, &format!("App {appid}"));
+            return;
+        }
+        self.is_search_mode = true;
+        self.view = View::Home;
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_term = trimmed.clone();
+        self.search_loading = true;
+        self.search_err = None;
+        self.search_items.clear();
+        if let Some(net) = &self.net {
+            net::spawn_search(net, self.search_seq, trimmed);
+        }
+    }
+
+    // ------------------------------------------------------------ paws CLI & Steam actions
+
+    pub fn add_game(&mut self, ctx: &mut Context, appid: u64, name: &str) {
+        if self.paws_adding_appid.is_some() || self.paws_removing_appid.is_some() {
+            return;
+        }
+        self.paws_adding_appid = Some(appid);
+        self.paws_error = None;
+        self.paws_error_appid = None;
+        if let Some(net) = &self.net {
+            net::spawn_paws_add(net, appid, name.to_string());
+        }
+        ctx.toast(Some(Icon::Download), format!("Fetching bundle & adding via paws ({appid})…"));
+    }
+
+    pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
+        if self.paws_adding_appid.is_some() || self.paws_removing_appid.is_some() {
+            return;
+        }
+        self.paws_removing_appid = Some(appid);
+        self.paws_error = None;
+        self.paws_error_appid = None;
+        if let Some(net) = &self.net {
+            net::spawn_paws_remove(net, appid);
+        }
+        ctx.toast(Some(Icon::Trash), format!("Removing AppID {appid} via paws…"));
+    }
+
+    pub fn copy_appid(&mut self, ctx: &mut Context, appid: u64) {
+        ctx.copy_text(appid.to_string());
+        ctx.toast(Some(Icon::Copy), format!("Copied AppID {appid}"));
+    }
+
+    pub fn refresh_steam_status(&mut self) {
+        if let Some(net) = &self.net {
+            net::spawn_check_steam(net);
+        }
+    }
+
+    pub fn toggle_steam(&mut self, ctx: &mut Context) {
+        let path = self.steam_path();
+        let running = self.steam_running;
+        if running {
+            ctx.toast(Some(Icon::Play), "Restarting Steam…");
+            std::thread::spawn(move || {
+                let _ = steam_local::restart_steam(&path);
+            });
+        } else {
+            match steam_local::launch_steam(&path) {
+                Ok(msg) => ctx.toast(Some(Icon::Check), msg),
+                Err(e) => ctx.toast(Some(Icon::Warning), e),
+            }
+        }
+    }
+
+    pub fn switch_steam_location(&mut self, ctx: &mut Context) {
+        let current = self.steam_path();
+        if let Some(chosen) = steam_local::pick_steam_folder(Some(&current)) {
+            let s = chosen.to_string_lossy().to_string();
+            self.state.steam_path = Some(s.clone());
+            self.state.save();
+            ctx.toast(Some(Icon::Check), format!("Steam location set to {s}"));
+        }
+    }
+
+    pub fn open_steam_root(&mut self, ctx: &mut Context) {
+        if let Err(e) = steam_local::open_folder(&self.steam_path()) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
+    }
+
+    pub fn open_steamapps_folder(&mut self, ctx: &mut Context) {
+        let p = self.steam_path().join("steamapps").join("common");
+        if let Err(e) = steam_local::open_folder(&p) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
+    }
+
+    pub fn open_lua_folder(&mut self, ctx: &mut Context) {
+        let p = self.steam_path().join("config").join("stplug-in");
+        if let Err(e) = steam_local::open_folder(&p) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
+    }
+
+    pub fn open_manifest_folder(&mut self, ctx: &mut Context) {
+        let p = self.steam_path().join("config").join("depotcache");
+        if let Err(e) = steam_local::open_folder(&p) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
+    }
+
+    // ------------------------------------------------------------ images
+
+    pub fn want_image(&mut self, url: &str, fallback: Option<&str>, max_w: u32) -> Option<Img> {
+        if url.is_empty() {
+            return None;
+        }
+        let key = ImageKey {
+            url: url.to_string(),
+            fallback_url: fallback.filter(|s| !s.is_empty()).map(str::to_string),
+            max_w,
+        };
+        match self.images.get(&key) {
+            Some(ImageSlot::Ready { id, w, h }) => {
+                return Some(Img { id: *id, w: *w, h: *h });
+            }
+            Some(ImageSlot::Loading) | Some(ImageSlot::Failed) => return None,
+            None => {}
+        }
+        self.images.insert(key.clone(), ImageSlot::Loading);
+        if let Some(net) = &self.net {
+            net::spawn_image(net, key);
+        }
+        None
+    }
+
+    fn backdrop_art_for(&mut self, view: &View) -> Option<Img> {
+        let View::Detail(appid) = view else {
+            return None;
+        };
+        let appid = *appid;
+        let (bg, header) = match self.details.get(&appid).map(|e| &e.state) {
+            Some(DetailState::Loaded(d)) => (d.background.clone(), d.header_image.clone()),
+            _ => return None,
+        };
+        self.want_image(&bg, Some(&header), HERO_W)
+    }
+
+    // ------------------------------------------------------------ lightbox
+
+    pub fn open_lightbox(&mut self, appid: u64, index: usize) {
+        let (title, items) = match self.details.get(&appid).map(|e| &e.state) {
+            Some(DetailState::Loaded(d)) => (
+                d.name.clone(),
+                d.screenshots
+                    .iter()
+                    .map(|s| LightboxItem {
+                        url: s.full.clone(),
+                        fallback: Some(s.thumb.clone()),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        let index = index.min(items.len() - 1);
+        self.lightbox = Some(Lightbox { title, items, index });
+    }
+
+    pub fn open_header_lightbox(&mut self, _appid: u64, title: &str, header_url: &str) {
+        self.lightbox = Some(Lightbox {
+            title: title.to_string(),
+            items: vec![LightboxItem {
+                url: header_url.to_string(),
+                fallback: None,
+            }],
+            index: 0,
+        });
+    }
+
+    pub fn open_spotlight_lightbox(&mut self) {
+        let Some(it) = self.spotlight_items.get(self.spotlight_index) else {
+            return;
+        };
+        let items = if !it.screenshots.is_empty() {
+            it.screenshots
+                .iter()
+                .map(|s| LightboxItem {
+                    url: s.full.clone(),
+                    fallback: Some(s.thumb.clone()),
+                })
+                .collect()
+        } else {
+            vec![LightboxItem {
+                url: it.hero_image.clone(),
+                fallback: Some(it.image.clone()),
+            }]
+        };
+        self.lightbox = Some(Lightbox {
+            title: it.name.clone(),
+            items,
+            index: 0,
+        });
+    }
+
+    pub fn lightbox_step(&mut self, delta: i32) {
+        if let Some(lb) = &mut self.lightbox {
+            let n = lb.items.len() as i32;
+            if n > 0 {
+                lb.index = (((lb.index as i32 + delta) % n) + n) as usize % n as usize;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn handle_event(&mut self, ctx: &mut Context, ev: Event) {
+        match ev {
+            Event::Spotlight { items } => {
+                self.spotlight_loading = false;
+                if !items.is_empty() {
+                    self.spotlight_items = items;
+                    self.spotlight_index = 0;
+                }
+            }
+            Event::DiscoverPage { seq, result } => {
+                if seq != self.feed_seq {
+                    return;
+                }
+                self.feed_loading = false;
+                match result {
+                    Ok(items) => {
+                        if items.is_empty() {
+                            self.feed_err = None;
+                        } else {
+                            for it in &items {
+                                self.seen_feed_ids.insert(it.appid);
+                            }
+                            self.feed_items.extend(items);
+                        }
+                    }
+                    Err(e) => {
+                        self.feed_err = Some(format!("Could not fetch more games: {e}"));
+                    }
+                }
+            }
+            Event::Search { seq, result } => {
+                if seq != self.search_seq {
+                    return;
+                }
+                self.search_loading = false;
+                match result {
+                    Ok(items) => {
+                        self.search_items = items;
+                        self.search_err = None;
+                    }
+                    Err(e) => {
+                        self.search_err = Some(e);
+                    }
+                }
+            }
+            Event::Detail { seq, appid, result } => {
+                if seq != self.detail_seq {
+                    return;
+                }
+                let Some(entry) = self.details.get_mut(&appid) else {
+                    return;
+                };
+                match result {
+                    Ok(Some(d)) => {
+                        entry.name = d.name.clone();
+                        entry.state = DetailState::Loaded(Rc::new(*d));
+                    }
+                    Ok(None) => entry.state = DetailState::NotFound,
+                    Err(e) => entry.state = DetailState::Failed(e),
+                }
+            }
+            Event::Image { key, result } => {
+                let slot = match result {
+                    Ok(data) if data.width > 0 && data.height > 0 => {
+                        let id = ctx.add_image(data.width, data.height, data.pixels);
+                        ImageSlot::Ready { id, w: data.width, h: data.height }
+                    }
+                    _ => ImageSlot::Failed,
+                };
+                self.images.insert(key, slot);
+            }
+            Event::PawsAddFinished { appid, result } => {
+                self.paws_adding_appid = None;
+                match result {
+                    Ok(msg) => {
+                        self.paws_error = None;
+                        self.paws_error_appid = None;
+                        self.paws_status_cache.insert(appid, true);
+                        ctx.toast(Some(Icon::Check), msg);
+                    }
+                    Err(e) => {
+                        self.paws_error = Some(e.clone());
+                        self.paws_error_appid = Some(appid);
+                        ctx.toast(Some(Icon::Warning), e);
+                    }
+                }
+            }
+            Event::PawsRemoveFinished { appid, result } => {
+                self.paws_removing_appid = None;
+                match result {
+                    Ok(removed) => {
+                        self.paws_error = None;
+                        self.paws_error_appid = None;
+                        self.paws_status_cache.insert(appid, false);
+                        ctx.toast(
+                            Some(Icon::Trash),
+                            format!("Removed via paws ({removed} items)."),
+                        );
+                    }
+                    Err(e) => {
+                        self.paws_error = Some(e.clone());
+                        self.paws_error_appid = Some(appid);
+                        ctx.toast(Some(Icon::Warning), e);
+                    }
+                }
+            }
+            Event::PawsStatus { appid, installed } => {
+                self.paws_status_pending.remove(&appid);
+                self.paws_status_cache.insert(appid, installed);
+            }
+            Event::SteamStatus { running } => {
+                self.steam_running = running;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- App
+
+impl App for SteamBro {
+    fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
+        // Remove the native OS title bar layer above our top bar and open maximized cleanly.
+        window.set_decorations(false);
+        window.set_maximized(true);
+        #[cfg(windows)]
+        {
+            use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(h) = handle.as_raw()
+            {
+                self.hwnd = h.hwnd.get();
+            }
+        }
+    }
+
+    fn setup(&mut self, ctx: &mut Context) {
+        theme::apply(ctx);
+        let waker = ctx.waker();
+        let net = Net::new(
+            move || {
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            },
+            6,
+            6,
+        );
+        self.net = Some(net);
+        self.load_spotlight();
+        self.load_next_discover_batch();
+        self.refresh_steam_status();
+    }
+
+    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        let events = self.net.as_ref().map(|n| n.poll()).unwrap_or_default();
+        for ev in events {
+            self.handle_event(ctx, ev);
+        }
+
+        // Keyboard shortcuts
+        if self.lightbox.is_some() {
+            if ctx.input.take_key(Key::Escape) {
+                self.lightbox = None;
+            }
+            if ctx.input.take_key(Key::Left) {
+                self.lightbox_step(-1);
+            }
+            if ctx.input.take_key(Key::Right) {
+                self.lightbox_step(1);
+            }
+        } else if self.profile_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.profile_open = false;
+            }
+        } else if self.menu_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.menu_open = false;
+                self.folders_submenu = false;
+            }
+        }
+        if ctx.input.take_key(Key::Enter) && self.lightbox.is_none() && !self.profile_open {
+            let term = self.query.trim().to_string();
+            if !term.is_empty() {
+                self.submit_search(&term);
+            }
+        }
+
+        let screen = ctx.screen;
+        let top_rect = rect(screen.min.x, screen.min.y, screen.width(), ui::topbar::TOPBAR_H);
+        let content = Rect {
+            min: vec2(screen.min.x + 24.0, top_rect.max.y),
+            max: vec2(screen.max.x - 24.0, screen.max.y),
+        };
+
+        // Backdrop: dark obsidian liquid glass matching large_mode.py (#10121a / #0b0d14 / #08090d)
+        let view_copy = self.view.clone();
+        let art_img = self.backdrop_art_for(&view_copy);
+        let target = if art_img.is_some() { 1.0 } else { 0.0 };
+        let art_alpha = ctx.animate(Id::new("backdrop-art-alpha"), target, Tuning::SMOOTH);
+        if let Some(i) = art_img {
+            self.art_last = Some((i.id, i.w, i.h));
+        }
+        let art = if art_alpha > 0.004 {
+            self.art_last.map(|(id, w, h)| (id, art_alpha.clamp(0.0, 1.0), w, h))
+        } else {
+            None
+        };
+        theme::paint_backdrop(ctx, ctx.time, art);
+
+        // Main view (Home/Search or Detail)
+        match self.view.clone() {
+            View::Home => {
+                region(ctx, "browse", content, |ui| ui::browse::home_or_search(self, ui));
+            }
+            View::Detail(appid) => {
+                region(ctx, ("detail", appid), content, |ui| ui::detail::detail(self, ui));
+            }
+        }
+
+        // Top navigation bar (floating liquid glass)
+        ui::topbar::topbar(self, ctx, top_rect);
+
+        // Overlays
+        ui::topbar::brand_menu(self, ctx);
+        ui::topbar::profile_modal(self, ctx);
+        if self.lightbox.is_some() {
+            ui::lightbox::lightbox(self, ctx);
+        }
+
+        // Gently animate background caustic glows
+        if ctx.input.focused && !ctx.theme.reduce_motion {
+            ctx.request_repaint_after(Duration::from_millis(42));
+        }
+    }
+}

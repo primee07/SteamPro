@@ -1,0 +1,7 @@
+[source.crates-io]
+replace-with = "vendored-sources"
+
+# Third-party crates live in `vendor/` because cargo's own HTTPS transfer
+# stalls on some networks. Refresh with `python tools/vendor.py` if needed.
+[source.vendored-sources]
+directory = "vendor"
