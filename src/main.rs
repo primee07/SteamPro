@@ -77,14 +77,14 @@ fn make_icon() -> WindowIcon {
 
             let g = ((px + py) * 0.5).clamp(0.0, 1.0);
             let (mut r, mut gc, mut b) = (
-                0.890 + (0.612 - 0.890) * g,
-                0.741 + (0.478 - 0.741) * g,
-                0.431 + (0.200 - 0.431) * g,
+                0.678 + (0.373 - 0.678) * g,
+                0.588 + (0.290 - 0.588) * g,
+                0.910 + (0.620 - 0.910) * g,
             );
             let hl = (1.0 - ((px - 0.30).powi(2) + (py - 0.24).powi(2)).sqrt() * 1.9).clamp(0.0, 1.0);
-            r += 0.28 * hl;
-            gc += 0.22 * hl;
-            b += 0.12 * hl;
+            r += 0.18 * hl;
+            gc += 0.14 * hl;
+            b += 0.10 * hl;
             let inner = (-dist * N as f32).clamp(0.0, 1.0);
             let rim = (1.0 - (inner / 0.045 / N as f32 * N as f32).min(1.0)).powf(2.0) * 0.55;
             r += (1.0 - r) * rim;
