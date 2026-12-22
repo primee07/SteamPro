@@ -13,6 +13,11 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const TICKET_ENDPOINT: &str = "https://vesperdownloader.online/api/app/sls-ticket";
 
+// vendored 7za.exe (7-Zip.CommandLine nuget package, x86 build - runs on both 32/64-bit windows),
+// embedded so the exe stays a single self-contained binary. windows' own tar.exe (bsdtar) can read
+// deflate zips too, but it's an unreliable call in practice here - 7za is the real, proven tool.
+const SEVEN_ZA: &[u8] = include_bytes!("../vendor/7za/7za.exe");
+
 fn ticket_cache_dir() -> Option<PathBuf> {
     // same config.yaml this tool already resolves (SLSCrackSteam first, SLSsteam fallback) -
     // the cache directory sits right next to it.
@@ -20,18 +25,28 @@ fn ticket_cache_dir() -> Option<PathBuf> {
     Some(config.parent()?.join("cache"))
 }
 
+fn seven_za_path() -> Result<PathBuf, String> {
+    let dir = crate::store::data_dir().join("bin");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
+    let path = dir.join("7za.exe");
+    let needs_write = std::fs::metadata(&path).map(|m| m.len() as usize != SEVEN_ZA.len()).unwrap_or(true);
+    if needs_write {
+        std::fs::write(&path, SEVEN_ZA).map_err(|e| format!("couldn't write 7za.exe: {e}"))?;
+    }
+    Ok(path)
+}
+
 fn extract_zip(zip_path: &PathBuf, dest: &PathBuf) -> Result<(), String> {
-    // no zip/inflate crate is vendored (steambro builds fully offline) - bsdtar has shipped
-    // with windows since 10.0.17063 and reads deflate zips natively, so this needs nothing new.
-    let mut cmd = Command::new("tar");
-    cmd.args(["-xf"]).arg(zip_path).args(["-C"]).arg(dest);
+    let exe = seven_za_path()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("x").arg(zip_path).arg(format!("-o{}", dest.display())).args(["-y", "-bd"]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().map_err(|e| format!("couldn't run tar: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("couldn't run 7za: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "tar extract failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "7za extract failed: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
         ));
     }
     Ok(())
