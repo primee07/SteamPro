@@ -1,7 +1,3 @@
-//! SteamBro — a dark liquid-glass Steam store browser & Lua manager.
-//!
-//! Run with no arguments for the desktop window, or with
-//! `--shots [directory]` to render a set of headless screenshots.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -55,9 +51,7 @@ fn main() {
     }
 }
 
-// ================================================================ app icon
 
-/// Draws the 64×64 window icon: a glossy cyan-to-cobalt liquid-glass squircle with a white bolt.
 fn make_icon() -> WindowIcon {
     const OUT: usize = 64;
     const SS: usize = 4;
@@ -81,12 +75,11 @@ fn make_icon() -> WindowIcon {
                 continue;
             }
 
-            // #38bdf8 cyan-sky to #1d4ed8 cobalt
             let g = ((px + py) * 0.5).clamp(0.0, 1.0);
             let (mut r, mut gc, mut b) = (
-                0.22 + (0.11 - 0.22) * g,
-                0.74 + (0.31 - 0.74) * g,
-                0.97 + (0.85 - 0.97) * g,
+                0.890 + (0.612 - 0.890) * g,
+                0.741 + (0.478 - 0.741) * g,
+                0.431 + (0.200 - 0.431) * g,
             );
             let hl = (1.0 - ((px - 0.30).powi(2) + (py - 0.24).powi(2)).sqrt() * 1.9).clamp(0.0, 1.0);
             r += 0.28 * hl;
@@ -164,7 +157,6 @@ fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-// ================================================================ screenshots
 
 const SHOT_W: u32 = 1360;
 const SHOT_H: u32 = 860;
@@ -177,14 +169,12 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     app.setup(&mut host.ctx);
     host.step(&mut app, 1.0 / 60.0, &[]);
 
-    // 1. Home (Spotlight + Discover Games grid)
     wait_home(&mut host, &mut app, 30.0);
     wait_images(&mut host, &mut app, 30.0);
     settle(&mut host, &mut app, 60);
     write_png(&host, &dir.join("01-home.png"))?;
     println!("wrote 01-home.png");
 
-    // 2. Search results
     app.query = "hades".into();
     app.submit_search("hades");
     wait_search(&mut host, &mut app, 25.0);
@@ -193,7 +183,6 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     write_png(&host, &dir.join("02-results.png"))?;
     println!("wrote 02-results.png");
 
-    // 3. Game detail page (ELDEN RING)
     app.open_detail(1245620, "ELDEN RING");
     wait_detail(&mut host, &mut app, 1245620, 25.0);
     wait_images(&mut host, &mut app, 30.0);
@@ -201,7 +190,6 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     write_png(&host, &dir.join("03-detail.png"))?;
     println!("wrote 03-detail.png");
 
-    // 4. Game detail scrolled down
     host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(700.0, 500.0))]);
     for _ in 0..8 {
         host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, -240.0))]);
@@ -211,7 +199,6 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     write_png(&host, &dir.join("04-detail-scrolled.png"))?;
     println!("wrote 04-detail-scrolled.png");
 
-    // 5. Top-left brand menu open with Steam Folders submenu
     app.return_home();
     app.menu_open = true;
     app.folders_submenu = true;
@@ -219,7 +206,6 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     write_png(&host, &dir.join("05-menu.png"))?;
     println!("wrote 05-menu.png");
 
-    // 6. Screenshot lightbox
     app.menu_open = false;
     app.folders_submenu = false;
     app.open_detail(1245620, "ELDEN RING");

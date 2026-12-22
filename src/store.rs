@@ -1,6 +1,3 @@
-//! Local, on-disk state: active Steam path, saved library, recently viewed
-//! games and locations of the image/API caches. Lives in
-//! `%LOCALAPPDATA%\SteamBro` on Windows and the XDG data directory elsewhere.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -46,6 +43,15 @@ pub struct SavedGame {
     pub added: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PerfMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -54,6 +60,8 @@ pub struct State {
     pub library: Vec<SavedGame>,
     #[serde(default)]
     pub recent: Vec<SavedGame>,
+    #[serde(default)]
+    pub performance: PerfMode,
 }
 
 const STATE_FILE: &str = "state.json";
@@ -84,8 +92,6 @@ impl State {
         self.library.iter().any(|g| g.appid == appid)
     }
 
-    /// Adds the game to the library, or removes it if it is already there.
-    /// Returns `true` when the game is now saved.
     pub fn toggle_saved(&mut self, appid: u64, name: &str) -> bool {
         if let Some(pos) = self.library.iter().position(|g| g.appid == appid) {
             self.library.remove(pos);
@@ -109,8 +115,6 @@ impl State {
     }
 }
 
-/// Cache filename for a URL: stable FNV-1a 64-bit hash plus the URL length.
-/// Not cryptographic — it only has to avoid collisions between cache keys.
 pub fn url_key(url: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.bytes() {
@@ -137,7 +141,6 @@ mod tests {
         }
         assert_eq!(s.recent.len(), MAX_RECENT);
         assert_eq!(s.recent[0].appid, 12);
-        // Re-viewing moves an entry to the front without duplicating it.
         s.push_recent(5, "Game 5");
         assert_eq!(s.recent[0].appid, 5);
         assert_eq!(s.recent.iter().filter(|g| g.appid == 5).count(), 1);

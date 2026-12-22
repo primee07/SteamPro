@@ -1,10 +1,9 @@
-//! SteamBro's top navigation bar, brand dropdown menu (with Steam Folders
-//! submenu), and Manage Profile modal — matching `large_mode.py`.
 
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 
 use crate::app::{APP_VERSION, SteamBro, View};
+use crate::store;
 use crate::theme;
 use crate::ui::widgets::{self, BtnVariant};
 
@@ -32,7 +31,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
     let cy = bar.center().y;
     let mut x = bar.min.x + 18.0;
 
-    // ---- Brand button ("SteamBro" + icon + chevron)
     let brand_rect = rect(x, cy - 17.0, 138.0, 34.0);
     let brand_id = ui.make_id("brand-btn");
     let brand_resp = ui.interact(brand_id, brand_rect, Sense::Click);
@@ -79,7 +77,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
     }
     x = brand_rect.max.x + 10.0;
 
-    // ---- Version badge (v1.0.7)
     let ver_str = format!("v{APP_VERSION}");
     let ver_l = ui.layout_text(&ver_str, &TextStyle::new(10.0).weight(Weight::Bold));
     let ver_w = ver_l.size.x + 16.0;
@@ -93,14 +90,13 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
             &ver_l,
             8.0,
             Corner::Radius(6.0),
-            Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.11),
+            theme::ACCENT.alpha(0.14),
             Color::TRANSPARENT,
             theme::ACCENT_BRIGHT,
         );
     }
     x += ver_w + 10.0;
 
-    // ---- Divider + Back button (shown on Search Results & Detail View)
     if show_back {
         ui.painter().fill(
             rect(x, cy - 9.0, 1.0, 18.0),
@@ -125,7 +121,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
         }
     }
 
-    // ---- Centered unified command-palette search capsule + embedded Search pill
     let btn_w = 70.0;
     let total_w = 500.0_f32.min((bar.width() - 480.0).max(250.0));
     let search_w = (total_w - btn_w - 6.0).max(160.0);
@@ -175,7 +170,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
         app.submit_search(&term);
     }
 
-    // ---- Right utility cluster (Lua folder | Minimize | Close)
     let close_r = rect(bar.max.x - 12.0 - 30.0, cy - 15.0, 30.0, 30.0);
     let cid = ui.make_id("top-close");
     let close_resp = ui.interact(cid, close_r, Sense::Click).on_hover_text(&mut ui, "Exit SteamBro");
@@ -220,7 +214,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
         app.minimize_window();
     }
 
-    // Subtle hairline separator between folder shortcut and window controls
     ui.painter().fill(
         rect(min_r.min.x - 8.0, cy - 8.0, 1.0, 16.0),
         0.0,
@@ -247,7 +240,6 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
     let _ = x;
 }
 
-/// Floating liquid-glass dropdown menu under the top-left `SteamBro` button.
 pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     if !app.menu_open {
         return;
@@ -257,20 +249,21 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     let mut ui = Ui::new(ctx, layer, Id::new("brand-menu-ui"), screen);
     ui.spacing = 0.0;
 
-    // Clicking outside closes the menu
     let scrim = ui.interact(ui.make_id("bm-scrim"), screen, Sense::Click);
     let mut close = scrim.clicked();
+    let pop = ui.ctx.animate_bool(Id::new("bm-pop"), true, Tuning::SMOOTH);
 
     let menu_x = 18.0;
-    let menu_y = TOPBAR_H + 4.0;
+    let menu_y = TOPBAR_H + 4.0 + (1.0 - pop) * 6.0;
     let menu_w = 220.0;
-    let menu_h = 220.0;
+    let menu_h = 258.0;
     let menu_r = rect(menu_x, menu_y, menu_w, menu_h);
 
     let _ = ui.glass(Id::new("bm-glass"), menu_r, Corner::Radius(12.0), theme::PANEL, true);
     let _ = ui.interact(ui.make_id("bm-block"), menu_r, Sense::Hover);
     {
         let mut p = ui.painter();
+        p.opacity = pop;
         p.fill(
             menu_r,
             Corner::Radius(12.0),
@@ -292,7 +285,6 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     }
     y += 38.0;
 
-    // Divider
     ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
     y += 9.0;
 
@@ -309,7 +301,6 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     let folders_y = y;
     y += 38.0;
 
-    // Divider
     ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
     y += 9.0;
 
@@ -319,11 +310,28 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     }
     y += 36.0;
 
+    let perf_label = match app.state.performance {
+        store::PerfMode::Auto => "Performance: Auto",
+        store::PerfMode::On => "Performance: Low power",
+        store::PerfMode::Off => "Performance: Full",
+    };
+    if menu_row(&mut ui, "bm-perf", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), perf_label, Some(Icon::Sliders), false) {
+        app.state.performance = match app.state.performance {
+            store::PerfMode::Auto => store::PerfMode::On,
+            store::PerfMode::On => store::PerfMode::Off,
+            store::PerfMode::Off => store::PerfMode::Auto,
+        };
+        app.state.save();
+    }
+    y += 38.0;
+
+    ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
+    y += 9.0;
+
     if menu_row_danger(&mut ui, "bm-exit", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), "Exit SteamBro") {
         std::process::exit(0);
     }
 
-    // Submenu: Steam Folders
     if app.folders_submenu {
         let sub_x = menu_r.max.x + 8.0;
         let sub_y = folders_y - 4.0;
@@ -399,7 +407,7 @@ fn menu_row(
     {
         let mut p = ui.painter();
         if hov > 0.01 {
-            p.fill(r, Corner::Radius(8.0), Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.14 * hov));
+            p.fill(r, Corner::Radius(8.0), theme::ACCENT.alpha(0.14 * hov));
             p.stroke(r.shrink(0.5), Corner::Radius(8.0), 1.0, theme::ACCENT.alpha(0.32 * hov));
         }
         let mut tx = r.min.x + 12.0;
@@ -434,7 +442,6 @@ fn menu_row_danger(ui: &mut Ui, id_salt: impl std::hash::Hash, r: Rect, label: &
     resp.clicked()
 }
 
-/// Themed dark liquid-glass Manage Profile modal matching `ManageProfileDialog`.
 pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
     if !app.profile_open {
         return;
@@ -445,10 +452,14 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
     ui.spacing = 0.0;
 
     let scrim = ui.interact(ui.make_id("pm-scrim"), screen, Sense::Click);
-    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.72));
+    let pop = ui.ctx.animate_bool(Id::new("pm-pop"), true, Tuning::SMOOTH);
+    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
     let mut close = scrim.clicked();
 
-    let card_r = Rect::from_center_size(screen.center(), vec2(440.0, 224.0));
+    let card_r = {
+        let base = Rect::from_center_size(screen.center(), vec2(440.0, 224.0));
+        Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
+    };
     let _ = ui.glass(Id::new("pm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
     let _ = ui.interact(ui.make_id("pm-block"), card_r, Sense::Hover);
 
@@ -463,16 +474,16 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
 
     {
         let mut p = ui.painter();
+        p.opacity = pop;
         p.gradient(
             card_r,
             Corner::Radius(13.0),
-            Color::rgba(16.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, 0.90),
-            Color::rgba(8.0 / 255.0, 9.0 / 255.0, 13.0 / 255.0, 0.94),
+            Color::rgba(16.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, 0.68),
+            Color::rgba(8.0 / 255.0, 9.0 / 255.0, 13.0 / 255.0, 0.74),
             vec2(0.0, 1.0),
         );
         p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
 
-        // Header logo + title + badge
         let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
         widgets::paint_logo(&mut p, logo_r);
         p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT);
@@ -484,15 +495,13 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
             &badge_l,
             6.0,
             Corner::Radius(4.0),
-            Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.15),
-            Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.30),
+            theme::ACCENT.alpha(0.15),
+            theme::ACCENT.alpha(0.30),
             theme::ACCENT,
         );
 
-        // Divider
         p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
 
-        // Inner box
         let box_r = rect(card_r.min.x + 20.0, card_r.min.y + 62.0, card_r.width() - 40.0, 102.0);
         p.fill(box_r, Corner::Radius(9.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80));
         p.stroke(box_r.shrink(0.5), Corner::Radius(9.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
