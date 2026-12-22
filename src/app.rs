@@ -1,4 +1,3 @@
-//! Application state, event handling and the frame loop for SteamBro.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -77,19 +76,16 @@ pub struct SteamBro {
 
     pub view: View,
 
-    // Top-left brand menu & profile modal
     pub menu_open: bool,
     pub folders_submenu: bool,
     pub profile_open: bool,
     pub steam_running: bool,
 
-    // Spotlight showcase (5 curated flagship PC games)
     pub spotlight_items: Vec<SpotlightItem>,
     pub spotlight_index: usize,
     pub spotlight_loading: bool,
     pub spotlight_seed: u64,
 
-    // Infinite Discover Games feed
     pub feed_seq: u64,
     pub feed_loading: bool,
     pub feed_err: Option<String>,
@@ -97,7 +93,6 @@ pub struct SteamBro {
     pub seen_feed_ids: HashSet<u64>,
     pub page_queue: Vec<usize>,
 
-    // Search
     pub query: String,
     pub is_search_mode: bool,
     pub search_term: String,
@@ -106,15 +101,12 @@ pub struct SteamBro {
     pub search_err: Option<String>,
     pub search_items: Vec<DiscoverItem>,
 
-    // Game details
     pub detail_seq: u64,
     pub details: HashMap<u64, DetailEntry>,
     pub detail_shot_idx: usize,
 
-    // Native window handle (for Minimize button on frameless window)
     pub hwnd: isize,
 
-    // paws CLI state
     pub paws_adding_appid: Option<u64>,
     pub paws_removing_appid: Option<u64>,
     pub paws_error: Option<String>,
@@ -122,13 +114,11 @@ pub struct SteamBro {
     paws_status_cache: HashMap<u64, bool>,
     paws_status_pending: HashSet<u64>,
 
-    // Decoded images
     pub images: HashMap<ImageKey, ImageSlot>,
 
-    // Image enlarge lightbox
     pub lightbox: Option<Lightbox>,
+    pub lightbox_seq: u64,
 
-    // Backdrop artwork fade
     art_last: Option<(ImageId, u32, u32)>,
 }
 
@@ -172,6 +162,7 @@ impl SteamBro {
             paws_status_pending: HashSet::new(),
             images: HashMap::new(),
             lightbox: None,
+            lightbox_seq: 0,
             art_last: None,
         };
         app.reset_page_queue();
@@ -212,7 +203,6 @@ impl SteamBro {
         self.page_queue = pages;
     }
 
-    // ------------------------------------------------------------ navigation
 
     pub fn return_home(&mut self) {
         self.view = View::Home;
@@ -251,7 +241,6 @@ impl SteamBro {
         self.open_detail(appid, "");
     }
 
-    // ------------------------------------------------------------ spotlight & discover
 
     pub fn load_spotlight(&mut self) {
         if self.spotlight_loading {
@@ -290,7 +279,6 @@ impl SteamBro {
         self.load_next_discover_batch();
     }
 
-    // ------------------------------------------------------------ search
 
     pub fn submit_search(&mut self, raw: &str) {
         let trimmed = raw.trim().to_string();
@@ -298,7 +286,6 @@ impl SteamBro {
             self.return_home();
             return;
         }
-        // Direct AppID or Steam Store URL opens the detail view immediately!
         if let Some(appid) = steam::extract_appid_from_query(&trimmed) {
             self.open_detail(appid, &format!("App {appid}"));
             return;
@@ -315,7 +302,6 @@ impl SteamBro {
         }
     }
 
-    // ------------------------------------------------------------ paws CLI & Steam actions
 
     pub fn add_game(&mut self, ctx: &mut Context, appid: u64, name: &str) {
         if self.paws_adding_appid.is_some() || self.paws_removing_appid.is_some() {
@@ -407,7 +393,6 @@ impl SteamBro {
         }
     }
 
-    // ------------------------------------------------------------ images
 
     pub fn want_image(&mut self, url: &str, fallback: Option<&str>, max_w: u32) -> Option<Img> {
         if url.is_empty() {
@@ -444,7 +429,6 @@ impl SteamBro {
         self.want_image(&bg, Some(&header), HERO_W)
     }
 
-    // ------------------------------------------------------------ lightbox
 
     pub fn open_lightbox(&mut self, appid: u64, index: usize) {
         let (title, items) = match self.details.get(&appid).map(|e| &e.state) {
@@ -464,10 +448,12 @@ impl SteamBro {
             return;
         }
         let index = index.min(items.len() - 1);
+        self.lightbox_seq = self.lightbox_seq.wrapping_add(1);
         self.lightbox = Some(Lightbox { title, items, index });
     }
 
     pub fn open_header_lightbox(&mut self, _appid: u64, title: &str, header_url: &str) {
+        self.lightbox_seq = self.lightbox_seq.wrapping_add(1);
         self.lightbox = Some(Lightbox {
             title: title.to_string(),
             items: vec![LightboxItem {
@@ -496,6 +482,7 @@ impl SteamBro {
                 fallback: Some(it.image.clone()),
             }]
         };
+        self.lightbox_seq = self.lightbox_seq.wrapping_add(1);
         self.lightbox = Some(Lightbox {
             title: it.name.clone(),
             items,
@@ -512,7 +499,6 @@ impl SteamBro {
         }
     }
 
-    // ------------------------------------------------------------ events
 
     fn handle_event(&mut self, ctx: &mut Context, ev: Event) {
         match ev {
@@ -631,11 +617,9 @@ impl SteamBro {
     }
 }
 
-// ---------------------------------------------------------------- App
 
 impl App for SteamBro {
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
-        // Remove the native OS title bar layer above our top bar and open maximized cleanly.
         window.set_decorations(false);
         window.set_maximized(true);
         #[cfg(windows)]
@@ -667,13 +651,21 @@ impl App for SteamBro {
         self.refresh_steam_status();
     }
 
-    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+    fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {
+        let lean = match self.state.performance {
+            store::PerfMode::On => true,
+            store::PerfMode::Off => false,
+            store::PerfMode::Auto => {
+                ctx.time > 2.0 && (info.peak.ui_ms + info.peak.encode_ms + info.peak.gpu_ms.unwrap_or(0.0)) > 20.0
+            }
+        };
+        theme::set_lean(ctx, lean);
+
         let events = self.net.as_ref().map(|n| n.poll()).unwrap_or_default();
         for ev in events {
             self.handle_event(ctx, ev);
         }
 
-        // Keyboard shortcuts
         if self.lightbox.is_some() {
             if ctx.input.take_key(Key::Escape) {
                 self.lightbox = None;
@@ -708,7 +700,6 @@ impl App for SteamBro {
             max: vec2(screen.max.x - 24.0, screen.max.y),
         };
 
-        // Backdrop: dark obsidian liquid glass matching large_mode.py (#10121a / #0b0d14 / #08090d)
         let view_copy = self.view.clone();
         let art_img = self.backdrop_art_for(&view_copy);
         let target = if art_img.is_some() { 1.0 } else { 0.0 };
@@ -723,7 +714,6 @@ impl App for SteamBro {
         };
         theme::paint_backdrop(ctx, ctx.time, art);
 
-        // Main view (Home/Search or Detail)
         match self.view.clone() {
             View::Home => {
                 region(ctx, "browse", content, |ui| ui::browse::home_or_search(self, ui));
@@ -733,17 +723,14 @@ impl App for SteamBro {
             }
         }
 
-        // Top navigation bar (floating liquid glass)
         ui::topbar::topbar(self, ctx, top_rect);
 
-        // Overlays
         ui::topbar::brand_menu(self, ctx);
         ui::topbar::profile_modal(self, ctx);
         if self.lightbox.is_some() {
             ui::lightbox::lightbox(self, ctx);
         }
 
-        // Gently animate background caustic glows
         if ctx.input.focused && !ctx.theme.reduce_motion {
             ctx.request_repaint_after(Duration::from_millis(42));
         }

@@ -1,7 +1,3 @@
-//! Game Detail View matching `large_mode.py`:
-//! 1. Atmospheric frosted liquid-glass hero card (cover art + enlarge + info + right-side Add Lua card)
-//! 2. Widescreen 16:9 Screenshots & Photos gallery with thumbnail strip & enlarge icons
-//! 3. About This Game card
 
 use rust_glass::context::Cursor;
 use rust_glass::paint::Feather;
@@ -93,7 +89,6 @@ fn error_card(app: &mut SteamBro, ui: &mut Ui, appid: u64, err: &str) {
     });
 }
 
-// ================================================================ 1. HERO CARD
 
 fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let appid = d.appid;
@@ -132,8 +127,8 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
             p.gradient(
                 r,
                 0.0,
-                Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.78),
-                Color::rgba(9.0 / 255.0, 11.0 / 255.0, 17.0 / 255.0, 0.88),
+                Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.52),
+                Color::rgba(9.0 / 255.0, 11.0 / 255.0, 17.0 / 255.0, 0.64),
                 vec2(1.0, 0.0),
             );
             p.fill(
@@ -145,7 +140,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
         p.stroke(r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.11));
     }
 
-    // Left cover header artwork + corner enlarge icon
     let art_r = rect(r.min.x + pad, r.center().y - art_h * 0.5, art_w, art_h);
     {
         let mut p = ui.painter();
@@ -156,8 +150,10 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     if widgets::enlarge_button(ui, ("det-hero-enl", appid), ha_enl, "Enlarge cover image").clicked() {
         app.open_header_lightbox(appid, &d.name, &d.header_image);
     }
+    if installed {
+        widgets::paint_seal(ui, ("det-seal", appid), vec2(art_r.min.x + 20.0, art_r.min.y + 20.0), 28.0);
+    }
 
-    // Middle game info column
     let info_x = art_r.max.x + gap;
     let action_x = r.max.x - pad - action_w;
     let info_w = (action_x - gap - info_x).max(160.0);
@@ -181,7 +177,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     ui.painter().text(vec2(info_x, iy), &meta_l, theme::TEXT_DIM);
     iy += meta_l.size.y + 10.0;
 
-    // Chips row (Type + Genres + Metacritic)
     let mut cx = info_x;
     let kind_label = {
         let mut s = d.kind.clone();
@@ -262,8 +257,8 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
             p.gradient(
                 ac_r,
                 0.0,
-                Color::rgba(14.0 / 255.0, 19.0 / 255.0, 32.0 / 255.0, 0.88),
-                Color::rgba(9.0 / 255.0, 12.0 / 255.0, 20.0 / 255.0, 0.94),
+                Color::rgba(14.0 / 255.0, 19.0 / 255.0, 32.0 / 255.0, 0.62),
+                Color::rgba(9.0 / 255.0, 12.0 / 255.0, 20.0 / 255.0, 0.70),
                 vec2(0.0, 1.0),
             );
             let aura = if installed {
@@ -291,7 +286,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let aw = ac_r.width() - 32.0;
     let mut ay = ac_r.min.y + 15.0;
 
-    // Status pill + discount + price
     let (pill_txt, pill_bg, pill_fg) = if is_adding {
         ("● ADDING", theme::ACCENT.alpha(0.15), theme::ACCENT)
     } else if is_removing {
@@ -351,11 +345,9 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     }
     ay += 30.0;
 
-    // Divider
     ui.painter().fill(rect(ax, ay, aw, 1.0), 0.0, Color::white(0.08));
     ay += 11.0;
 
-    // Primary Add Game / Game Added button (via paws CLI)
     let (btn_txt, btn_ic, btn_var) = if is_adding {
         ("Adding…", Icon::Plus, BtnVariant::Primary)
     } else if is_removing {
@@ -382,7 +374,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     }
     ay += 48.0;
 
-    // Helper status text
     let (status_msg, status_col) = if is_adding {
         ("Fetching Lua & manifest, installing via paws…".to_string(), theme::ACCENT)
     } else if is_removing {
@@ -398,7 +389,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let st_l = ui.layout_text(&status_msg, &st_style);
     ui.painter().text(vec2(ax, ay), &st_l, status_col);
 
-    // Bottom util row: Copy ID + Remove (when added via paws)
     let util_y = ac_r.max.y - 15.0 - 30.0;
     let rm_w = if installed && !busy { 86.0 } else { 0.0 };
     let copy_w = if rm_w > 0.0 { aw - rm_w - 8.0 } else { aw };
@@ -437,7 +427,6 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     }
 }
 
-// ================================================================ 2. MEDIA GALLERY
 
 fn media_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let appid = d.appid;
@@ -470,7 +459,6 @@ fn media_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
         }
         ui.space(12.0);
 
-        // Main 16:9 widescreen stage with prev / next circle buttons
         let max_stage_w = (w - 108.0).clamp(480.0, 1080.0);
         let stage_h = (max_stage_w * 9.0 / 16.0).min(560.0);
         let stage_w = stage_h * 16.0 / 9.0;
@@ -486,7 +474,6 @@ fn media_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
             p.stroke(stage_r.shrink(0.5), Corner::Radius(10.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
         }
 
-        // Top-right enlarge button on main stage
         let enl_r = rect(stage_r.max.x - 10.0 - 30.0, stage_r.min.y + 10.0, 30.0, 30.0);
         if widgets::enlarge_button(ui, ("det-shot-enl", appid, idx), enl_r, "Enlarge screenshot").clicked() {
             app.open_lightbox(appid, idx);
@@ -505,7 +492,6 @@ fn media_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
 
         ui.space(14.0);
 
-        // Horizontal scrollable thumbnail strip
         let old = ui.spacing;
         ui.spacing = 10.0;
         ScrollArea::horizontal()
@@ -543,7 +529,6 @@ fn media_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     });
 }
 
-// ================================================================ 3. ABOUT CARD
 
 fn about_card(ui: &mut Ui, d: &GameDetail) {
     let body = if !d.about.is_empty() {

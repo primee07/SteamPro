@@ -1,5 +1,3 @@
-//! Home Spotlight Showcase + Infinite Discover Games grid + Search Results,
-//! matching `large_mode.py` exactly with dark liquid-glass surfaces.
 
 use rust_glass::context::Cursor;
 use rust_glass::paint::Feather;
@@ -29,11 +27,9 @@ pub fn home_or_search(app: &mut SteamBro, ui: &mut Ui) {
 fn render_home(app: &mut SteamBro, ui: &mut Ui) {
     let w = ui.available_width();
 
-    // ---- 1. Featured 2-Column Showcase (Spotlight Hero + Right Up-Next Rail)
     spotlight_section(app, ui, w);
     ui.space(22.0);
 
-    // ---- 2. Discover Games header row
     let hdr_r = ui.allocate(vec2(w, 46.0));
     let count = app.feed_items.len();
     let sub_txt = if count == 0 {
@@ -65,17 +61,16 @@ fn render_home(app: &mut SteamBro, ui: &mut Ui) {
     }
     ui.space(14.0);
 
-    // ---- 3. Discover Game Grid (4 cols >= 1320px else 3 cols)
     let items = app.feed_items.clone();
     if !items.is_empty() {
         let cols = if w >= 1260.0 { 4 } else { 3 };
         let gap = 14.0;
         let old = ui.spacing;
         ui.spacing = gap;
-        for chunk in items.chunks(cols) {
+        for (row, chunk) in items.chunks(cols).enumerate() {
             ui.grid(cols, gap, |ui, col| {
                 if let Some(item) = chunk.get(col) {
-                    store_game_card(app, ui, item);
+                    store_game_card(app, ui, item, row * cols + col);
                 }
             });
         }
@@ -113,7 +108,6 @@ fn render_home(app: &mut SteamBro, ui: &mut Ui) {
         );
     }
 
-    // Trigger load more when the footer is visible in the viewport (or clicked)
     let fresp = ui.interact(ui.make_id("feed-footer-click"), footer_r, Sense::Click);
     let visible = footer_r.min.y < ui.ctx.screen.max.y + 380.0;
     if (visible && !app.feed_loading && app.feed_err.is_none() && !app.feed_items.is_empty())
@@ -170,10 +164,10 @@ fn render_search(app: &mut SteamBro, ui: &mut Ui) {
         let gap = 14.0;
         let old = ui.spacing;
         ui.spacing = gap;
-        for chunk in items.chunks(cols) {
+        for (row, chunk) in items.chunks(cols).enumerate() {
             ui.grid(cols, gap, |ui, col| {
                 if let Some(item) = chunk.get(col) {
-                    store_game_card(app, ui, item);
+                    store_game_card(app, ui, item, row * cols + col);
                 }
             });
         }
@@ -181,7 +175,6 @@ fn render_search(app: &mut SteamBro, ui: &mut Ui) {
     }
 }
 
-// ================================================================ SPOTLIGHT
 
 fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
     let h = 296.0;
@@ -197,7 +190,6 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
     let active_idx = app.spotlight_index.min(items.len().saturating_sub(1));
     let current = items.get(active_idx).cloned();
 
-    // ---- Left Spotlight Hero Canvas (dark liquid-glass frame)
     let _ = ui.glass(Id::new("spot-hero-glass"), hero_r, Corner::Radius(14.0), theme::CARD_GLASS, true);
     if let Some(it) = &current {
         let bg_img = app.want_image(&it.hero_image, Some(&it.image), HERO_W);
@@ -207,14 +199,14 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
             let mut p = ui.painter();
             let mask = p.add_mask(hero_r, 14.0, false, Feather::default());
             p.with_mask(mask, |p| {
-                p.fill(hero_r, 0.0, Color::hex(0x0A0D15));
+                p.fill(hero_r, 0.0, theme::GRAPHITE_1);
                 widgets::paint_art(p, hero_r, Corner::Radius(0.0), bg_img, it.appid);
 
                 p.gradient(
                     Rect::from_min_size(hero_r.min, vec2(hero_r.width() * 0.90, hero_r.height())),
                     0.0,
-                    Color::rgba(9.0 / 255.0, 11.0 / 255.0, 18.0 / 255.0, 0.97),
-                    Color::rgba(9.0 / 255.0, 11.0 / 255.0, 18.0 / 255.0, 0.20),
+                    theme::GRAPHITE_1.alpha(0.97),
+                    theme::GRAPHITE_1.alpha(0.20),
                     vec2(1.0, 0.0),
                 );
                 p.gradient(
@@ -223,8 +215,8 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
                         vec2(hero_r.width(), hero_r.height() * 0.45),
                     ),
                     0.0,
-                    Color::rgba(8.0 / 255.0, 10.0 / 255.0, 16.0 / 255.0, 0.0),
-                    Color::rgba(8.0 / 255.0, 10.0 / 255.0, 16.0 / 255.0, 0.84),
+                    theme::BG_BOTTOM.alpha(0.0),
+                    theme::BG_BOTTOM.alpha(0.84),
                     vec2(0.0, 1.0),
                 );
                 p.fill(
@@ -236,7 +228,10 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
             p.stroke(hero_r.shrink(0.5), Corner::Radius(14.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.13));
         }
 
-        // Top tags
+        if has_lua {
+            widgets::paint_seal(ui, ("spot-seal", it.appid), vec2(hero_r.max.x - 36.0, hero_r.min.y + 36.0), 30.0);
+        }
+
         let mut bx = hero_r.min.x + 26.0;
         let by = hero_r.min.y + 20.0;
         let feat_l = ui.layout_text("●  FEATURED", &TextStyle::new(9.5).weight(Weight::Bold));
@@ -268,29 +263,13 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
                 theme::SALE_BRIGHT,
             ) + 6.0;
         }
-        if has_lua {
-            let ll = ui.layout_text("● ADDED", &TextStyle::new(9.5).weight(Weight::Bold));
-            let _ = widgets::paint_pill(
-                &mut ui.painter(),
-                bx,
-                by,
-                22.0,
-                &ll,
-                10.0,
-                Corner::Capsule,
-                theme::SALE.alpha(0.15),
-                theme::SALE_BRIGHT.alpha(0.32),
-                theme::SALE_SOFT,
-            );
-        }
+        let _ = bx;
 
-        // Top-right enlarge button
         let enl_r = rect(hero_r.max.x - 20.0 - 28.0, by - 2.0, 28.0, 28.0);
         if widgets::enlarge_button(ui, ("spot-enl", it.appid), enl_r, "Enlarge showcase image").clicked() {
             app.open_spotlight_lightbox();
         }
 
-        // Bottom info block
         let text_w = (hero_r.width() * 0.64).clamp(280.0, 580.0);
         let desc_style = TextStyle::new(12.2).wrap(text_w);
         let desc_clamped = widgets::clamp_lines(ui, &it.short_description, &desc_style, 2);
@@ -306,7 +285,6 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
         let cx = hero_r.min.x + 26.0;
         ui.painter().text(vec2(cx, title_y), &title_l, theme::TEXT);
 
-        // Genre chips + Metacritic + #appid
         let mut mx = cx;
         for g in it.genres.iter().take(3) {
             let gl = ui.layout_text(g, &TextStyle::new(10.0).weight(Weight::Semibold));
@@ -343,7 +321,6 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
 
         ui.painter().text(vec2(cx, desc_y), &desc_l, theme::TEXT_SOFT);
 
-        // Primary CTA button + price label
         let view_r = rect(cx, btn_y, 146.0, 36.0);
         if widgets::glass_button(
             ui,
@@ -366,7 +343,6 @@ fn spotlight_section(app: &mut SteamBro, ui: &mut Ui, w: f32) {
             Color::hex(0xE2E8F0),
         );
     } else {
-        // Loading state inside Spotlight Hero
         let mut p = ui.painter();
         p.fill(hero_r, Corner::Radius(14.0), Color::rgba(10.0 / 255.0, 13.0 / 255.0, 21.0 / 255.0, 0.85));
         p.stroke(hero_r.shrink(0.5), Corner::Radius(14.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.11));
@@ -433,20 +409,14 @@ fn rail_row(
     {
         let mut p = ui.painter();
         let (bg, border) = if active {
-            (
-                Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.14),
-                Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.58),
-            )
+            (theme::ACCENT.alpha(0.14), theme::ACCENT.alpha(0.58))
         } else if hov > 0.01 {
             (
-                Color::rgba(13.0 / 255.0, 17.0 / 255.0, 28.0 / 255.0, 0.65).lerp(Color::white(0.08), hov),
+                Color::rgba(0.051, 0.067, 0.110, 0.65).lerp(Color::white(0.08), hov),
                 Color::white(0.08 + 0.10 * hov),
             )
         } else {
-            (
-                Color::rgba(13.0 / 255.0, 17.0 / 255.0, 28.0 / 255.0, 0.56),
-                Color::rgba(1.0, 1.0, 1.0, 0.07),
-            )
+            (Color::rgba(0.051, 0.067, 0.110, 0.56), Color::rgba(1.0, 1.0, 1.0, 0.07))
         };
         p.fill(r, Corner::Radius(9.0), bg);
         p.stroke(r.shrink(0.5), Corner::Radius(9.0), 1.0, border);
@@ -462,9 +432,8 @@ fn rail_row(
     resp.clicked()
 }
 
-// ================================================================ STORE GAME CARD
 
-fn store_game_card(app: &mut SteamBro, ui: &mut Ui, item: &DiscoverItem) {
+fn store_game_card(app: &mut SteamBro, ui: &mut Ui, item: &DiscoverItem, index: usize) {
     let w = ui.available_width();
     let card_h = 230.0;
     let art_h = 154.0;
@@ -480,103 +449,98 @@ fn store_game_card(app: &mut SteamBro, ui: &mut Ui, item: &DiscoverItem) {
         if resp.hovered { 1.0 } else { 0.0 },
         Tuning::SMOOTH,
     );
-    let r = resp.rect;
+    let appear = widgets::stagger_appear(ui, resp.id, index);
+    let lift = (1.0 - appear) * 10.0 - hov * 4.0;
+    let scale = 1.0 + 0.012 * hov;
+    let r = Rect::from_center_size(resp.rect.translate(vec2(0.0, lift)).center(), resp.rect.size() * scale);
 
     let name_fit = widgets::truncate(ui.ctx, &item.name, 13.0, Weight::Bold, w - 28.0);
     let name_l = ui.layout_text(&name_fit, &TextStyle::new(13.0).weight(Weight::Bold));
-    let id_l = ui.layout_text(&format!("#{}", item.appid), &TextStyle::new(10.0).weight(Weight::Semibold));
-    let price_l = ui.layout_text(&item.price, &TextStyle::new(12.0).weight(Weight::Bold));
+    let id_l = ui.layout_text(&format!("#{}", item.appid), &TextStyle::new(10.0).weight(Weight::Semibold).mono());
+    let price_l = ui.layout_text(&item.price, &TextStyle::new(12.0).weight(Weight::Bold).mono());
 
-    let lua_l = has_lua.then(|| ui.layout_text("ADDED", &TextStyle::new(9.0).weight(Weight::Bold)));
     let disc_l = (item.discount > 0)
-        .then(|| ui.layout_text(&format!("-{}%", item.discount), &TextStyle::new(10.0).weight(Weight::Bold)));
+        .then(|| ui.layout_text(&format!("-{}%", item.discount), &TextStyle::new(10.0).weight(Weight::Bold).mono()));
 
-    let _ = ui.glass(resp.id.with("g"), r, Corner::Radius(12.0), theme::CARD_GLASS, false);
+    let mut mat = theme::CARD_GLASS;
+    mat.shadow = 0.40 + 0.16 * hov;
+    mat.shadow_y = 12.0 + 8.0 * hov;
+    let _ = ui.glass(resp.id.with("g"), r, Corner::Radius(12.0), mat, false);
 
     {
-        let mut p = ui.painter();
-        let top_c = Color::rgba(14.0 / 255.0, 18.0 / 255.0, 29.0 / 255.0, 0.72)
-            .lerp(Color::rgba(20.0 / 255.0, 26.0 / 255.0, 42.0 / 255.0, 0.84), hov);
-        let bot_c = Color::rgba(10.0 / 255.0, 13.0 / 255.0, 21.0 / 255.0, 0.82)
-            .lerp(Color::rgba(12.0 / 255.0, 16.0 / 255.0, 26.0 / 255.0, 0.90), hov);
-        let border = Color::rgba(1.0, 1.0, 1.0, 0.10)
-            .lerp(Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.62), hov);
+    let mut p = ui.painter();
+    p.opacity = appear;
+    let top_c = theme::GRAPHITE_2.alpha(0.70).lerp(theme::GRAPHITE_3.alpha(0.78), hov);
+    let bot_c = theme::GRAPHITE_1.alpha(0.78).lerp(theme::GRAPHITE_2.alpha(0.84), hov);
+    let border = Color::TRANSPARENT.lerp(theme::ACCENT.alpha(0.55), hov);
 
-        p.gradient(r, Corner::Radius(12.0), top_c, bot_c, vec2(0.0, 1.0));
+    p.gradient(r, Corner::Radius(12.0), top_c, bot_c, vec2(0.0, 1.0));
 
-        let art_r = Rect::from_min_size(r.min, vec2(w, art_h));
-        let mask = p.add_mask(
-            Rect::from_min_size(r.min, vec2(w, card_h)),
-            Corner::Radius(12.0),
-            false,
-            Feather::default(),
+    let art_r = Rect::from_min_size(r.min, vec2(w, art_h));
+    let mask = p.add_mask(
+        Rect::from_min_size(r.min, vec2(w, card_h)),
+        Corner::Radius(12.0),
+        false,
+        Feather::default(),
+    );
+    p.with_mask(mask, |p| {
+        widgets::paint_art(p, art_r, Corner::Radius(0.0), img, item.appid);
+        p.gradient(
+            Rect::from_min_size(vec2(art_r.min.x, art_r.min.y + art_h * 0.52), vec2(w, art_h * 0.48)),
+            0.0,
+            theme::GRAPHITE_2.alpha(0.0),
+            theme::GRAPHITE_1.alpha(0.92 - 0.07 * hov),
+            vec2(0.0, 1.0),
         );
-        p.with_mask(mask, |p| {
-            widgets::paint_art(p, art_r, Corner::Radius(0.0), img, item.appid);
-            p.gradient(
-                Rect::from_min_size(vec2(art_r.min.x, art_r.min.y + art_h * 0.52), vec2(w, art_h * 0.48)),
-                0.0,
-                Color::rgba(12.0 / 255.0, 15.0 / 255.0, 24.0 / 255.0, 0.0),
-                Color::rgba(14.0 / 255.0, 18.0 / 255.0, 29.0 / 255.0, 0.92 - 0.07 * hov),
-                vec2(0.0, 1.0),
-            );
-        });
+    });
 
-        if let Some(ll) = &lua_l {
-            let _ = widgets::paint_pill(
-                &mut p,
-                r.min.x + 10.0,
-                r.min.y + 8.0,
-                18.0,
-                ll,
-                7.0,
-                Corner::Radius(5.0),
-                theme::SALE.alpha(0.28),
-                theme::SALE_BRIGHT.alpha(0.58),
-                theme::SALE_SOFT,
-            );
-        }
-        if let Some(dl) = &disc_l {
-            let dw = dl.size.x + 14.0;
-            let _ = widgets::paint_pill(
-                &mut p,
-                r.max.x - 10.0 - dw,
-                r.min.y + 8.0,
-                19.0,
-                dl,
-                7.0,
-                Corner::Radius(5.0),
-                theme::SALE.alpha(0.30),
-                theme::SALE_BRIGHT.alpha(0.55),
-                theme::SALE_SOFT,
-            );
-        }
-
-        p.fill(
-            rect(r.min.x + 14.0, r.min.y + 1.2, (w - 28.0).max(0.0), 1.0),
-            Corner::Radius(0.5),
-            Color::white(0.09 + 0.08 * hov),
-        );
-        p.stroke(r.shrink(0.5), Corner::Radius(12.0), 1.0, border);
-
-        p.text(vec2(r.min.x + 14.0, r.min.y + art_h + 10.0), &name_l, theme::TEXT_WHITE);
+    if let Some(dl) = &disc_l {
+        let dw = dl.size.x + 14.0;
         let _ = widgets::paint_pill(
             &mut p,
-            r.min.x + 14.0,
-            r.max.y - 31.0,
+            r.max.x - 10.0 - dw,
+            r.min.y + 8.0,
             19.0,
-            &id_l,
-            6.0,
-            Corner::Radius(4.0),
-            Color::white(0.05),
-            Color::white(0.08),
-            theme::TEXT_DIM,
+            dl,
+            7.0,
+            Corner::Radius(5.0),
+            theme::SALE.alpha(0.30),
+            theme::SALE_BRIGHT.alpha(0.55),
+            theme::SALE_SOFT,
         );
-        p.text(
-            vec2(r.max.x - 14.0 - price_l.size.x, r.max.y - 21.5 - price_l.size.y * 0.5),
-            &price_l,
-            Color::hex(0xE2E8F0),
-        );
+    }
+
+    p.fill(
+        rect(r.min.x + 14.0, r.min.y + 1.2, (w - 28.0).max(0.0), 1.0),
+        Corner::Radius(0.5),
+        Color::white(0.07 + 0.08 * hov),
+    );
+    if border.a > 0.0 {
+        p.stroke(r.shrink(0.5), Corner::Radius(12.0), 1.0, border);
+    }
+
+    p.text(vec2(r.min.x + 14.0, r.min.y + art_h + 10.0), &name_l, theme::TEXT_WHITE);
+    let _ = widgets::paint_pill(
+        &mut p,
+        r.min.x + 14.0,
+        r.max.y - 31.0,
+        19.0,
+        &id_l,
+        6.0,
+        Corner::Radius(4.0),
+        Color::white(0.05),
+        Color::white(0.08),
+        theme::TEXT_DIM,
+    );
+    p.text(
+        vec2(r.max.x - 14.0 - price_l.size.x, r.max.y - 21.5 - price_l.size.y * 0.5),
+        &price_l,
+        theme::TEXT_SOFT,
+    );
+    }
+
+    if has_lua {
+        widgets::paint_seal(ui, (resp.id, "seal"), vec2(r.min.x + 20.0, r.min.y + 20.0), 26.0);
     }
 
     if resp.clicked() {

@@ -1,5 +1,3 @@
-//! Full-screen dark liquid-glass image enlarge lightbox matching
-//! `ImageLightboxDialog` in `large_mode.py`.
 
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
@@ -24,16 +22,16 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
     let mut ui = Ui::new(ctx, layer, Id::new("lightbox-ui"), screen);
     ui.spacing = 0.0;
 
-    // Frosted dark-glass scrim rgba(6, 8, 14, 0.92)
+    let pop = widgets::stagger_appear(&mut ui, Id::new("lightbox-pop").with(app.lightbox_seq), 0);
+
     ui.painter().fill(
         screen,
         0.0,
-        Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.92),
+        Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.70 * pop),
     );
     let scrim = ui.interact(ui.make_id("lb-scrim"), screen, Sense::Click);
     let mut close = scrim.clicked();
 
-    // Top row: title + counter pill + close button
     let title_str = if title.is_empty() {
         "Image Preview".to_string()
     } else {
@@ -68,7 +66,6 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
         close = true;
     }
 
-    // Main image area
     let area = Rect {
         min: vec2(screen.min.x + 92.0, screen.min.y + 72.0),
         max: vec2(screen.max.x - 92.0, screen.max.y - 34.0),
@@ -78,12 +75,15 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
         Some(i) => i.w as f32 / i.h.max(1) as f32,
         None => 16.0 / 9.0,
     };
-    let fit = widgets::fit_rect(area, aspect);
+    let fit_target = widgets::fit_rect(area, aspect);
+    let fit_scale = 0.96 + 0.04 * pop;
+    let fit = Rect::from_center_size(fit_target.center(), fit_target.size() * fit_scale);
 
     let _ = ui.glass(Id::new("lb-frame-g"), fit, Corner::Radius(12.0), theme::CARD_GLASS, true);
     {
         let mut p = ui.painter();
-        p.fill(fit, Corner::Radius(12.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.92));
+        p.opacity = pop;
+        p.fill(fit, Corner::Radius(12.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.45));
         widgets::paint_art(&mut p, fit, Corner::Radius(10.0), img, index as u64 * 17 + 1);
         p.stroke(fit.shrink(0.5), Corner::Radius(12.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
     }

@@ -1,5 +1,3 @@
-//! Shared SteamBro drawing helpers and custom-painted buttons matching
-//! `large_mode.py`'s `GlassActionButton`, badges, artwork tiles, and cards.
 
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
@@ -89,14 +87,14 @@ fn paint_placeholder(p: &mut Painter, rect: Rect, seed: u64) {
 
 pub fn paint_logo(p: &mut Painter, r: Rect) {
     let rad = r.width() * 0.28;
-    p.shadow(r, rad, r.width() * 0.36, Color::rgba(0.14, 0.56, 0.96, 0.45));
-    p.gradient(r, rad, Color::hex(0x38BDF8), Color::hex(0x1D4ED8), vec2(0.25, 1.0));
+    p.shadow(r, rad, r.width() * 0.36, theme::ACCENT_DEEP.alpha(0.45));
+    p.gradient(r, rad, theme::ACCENT_BRIGHT, theme::ACCENT_DEEP, vec2(0.25, 1.0));
     p.fill(
         rect(r.min.x + rad * 0.7, r.min.y + 1.5, r.width() - rad * 1.4, 1.3),
         Corner::Radius(0.65),
         Color::white(0.55),
     );
-    p.stroke(r, rad, 0.9, Color::rgba(0.49, 0.83, 0.99, 0.65));
+    p.stroke(r, rad, 0.9, theme::ACCENT_BRIGHT.alpha(0.65));
     p.icon(r.center(), r.width() * 0.52, Icon::Flash, Color::WHITE);
 }
 
@@ -134,16 +132,15 @@ pub fn glass_button(
         Tuning::SMOOTH,
     );
     let down = enabled && resp.held;
+    let scale = 1.0 + (if down { 0.01 } else { 0.035 }) * hov;
+    let r = Rect::from_center_size(r.center(), r.size() * scale);
 
     let corner = match variant {
         BtnVariant::Circle | BtnVariant::UtilIcon => Corner::Capsule,
         _ => Corner::Radius(radius.min(r.height() * 0.5)),
     };
 
-    let use_glass = matches!(
-        variant,
-        BtnVariant::Primary | BtnVariant::Success | BtnVariant::Ghost | BtnVariant::Circle
-    );
+    let use_glass = !matches!(variant, BtnVariant::UtilIcon);
     if use_glass {
         let mut mat = theme::CONTROL;
         mat.shadow = match variant {
@@ -152,8 +149,9 @@ pub fn glass_button(
             _ => 0.14,
         };
         mat.tint = Some(match variant {
-            BtnVariant::Primary => Color::rgba(0.086, 0.212, 0.439, 0.88),
+            BtnVariant::Primary => Color::rgba(0.071, 0.059, 0.031, 0.80),
             BtnVariant::Success => Color::rgba(0.043, 0.260, 0.190, 0.65),
+            BtnVariant::DangerGhost => Color::rgba(0.090, 0.043, 0.039, 0.65),
             BtnVariant::Circle => Color::rgba(0.031, 0.043, 0.071, 0.80),
             _ => Color::rgba(0.055, 0.071, 0.114, 0.70),
         });
@@ -171,40 +169,34 @@ pub fn glass_button(
     } else {
         match variant {
             BtnVariant::Primary => {
-                let c1 = Color::rgba(22.0 / 255.0, 54.0 / 255.0, 112.0 / 255.0, 0.88)
-                    .lerp(Color::rgba(30.0 / 255.0, 74.0 / 255.0, 152.0 / 255.0, 0.94), hov);
-                let c2 = Color::rgba(13.0 / 255.0, 34.0 / 255.0, 78.0 / 255.0, 0.92)
-                    .lerp(Color::rgba(19.0 / 255.0, 52.0 / 255.0, 114.0 / 255.0, 0.95), hov);
-                let rim = Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.61)
-                    .lerp(Color::rgba(125.0 / 255.0, 211.0 / 255.0, 252.0 / 255.0, 0.84), hov);
-                (c1, c2, rim, Color::rgba(0.49, 0.83, 0.99, 0.22), theme::TEXT_WHITE)
+                let c1 = theme::ACCENT_DEEP.alpha(0.88).lerp(theme::ACCENT.alpha(0.94), hov);
+                let c2 = theme::ACCENT_DEEP.alpha(0.78).lerp(theme::ACCENT_DEEP.alpha(0.95), hov);
+                let rim = theme::ACCENT.alpha(0.61).lerp(theme::ACCENT_BRIGHT.alpha(0.84), hov);
+                (c1, c2, rim, theme::ACCENT.alpha(0.22), Color::hex(0x1A1508))
             }
             BtnVariant::Success => {
-                let c1 = Color::rgba(16.0 / 255.0, 185.0 / 255.0, 129.0 / 255.0, 0.17 + 0.08 * hov);
-                let c2 = Color::rgba(5.0 / 255.0, 150.0 / 255.0, 105.0 / 255.0, 0.13 + 0.06 * hov);
-                let rim = Color::rgba(52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.53 + 0.22 * hov);
-                (c1, c2, rim, Color::rgba(0.65, 0.95, 0.82, 0.17), theme::SALE_SOFT)
+                let c1 = theme::SALE.alpha(0.17 + 0.08 * hov);
+                let c2 = theme::SALE.alpha(0.13 + 0.06 * hov);
+                let rim = theme::SALE_BRIGHT.alpha(0.53 + 0.22 * hov);
+                (c1, c2, rim, theme::SALE_SOFT.alpha(0.17), theme::SALE_SOFT)
             }
             BtnVariant::DangerGhost => {
-                let c1 = Color::rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.09 + 0.11 * hov);
-                let c2 = Color::rgba(153.0 / 255.0, 27.0 / 255.0, 27.0 / 255.0, 0.07 + 0.08 * hov);
-                let rim = Color::rgba(248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 0.30 + 0.32 * hov);
-                (c1, c2, rim, Color::rgba(1.0, 0.79, 0.79, 0.10), theme::DANGER_SOFT)
+                let c1 = theme::DANGER.alpha(0.09 + 0.11 * hov);
+                let c2 = theme::DANGER_DEEP.alpha(0.07 + 0.08 * hov);
+                let rim = theme::DANGER_BRIGHT.alpha(0.30 + 0.32 * hov);
+                (c1, c2, rim, theme::DANGER_SOFT.alpha(0.10), theme::DANGER_SOFT)
             }
             BtnVariant::SearchSubmit => {
-                let c1 = Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.11 + 0.09 * hov);
-                let c2 = Color::rgba(37.0 / 255.0, 99.0 / 255.0, 235.0 / 255.0, 0.09 + 0.08 * hov);
-                let rim = Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.34 + 0.25 * hov);
-                (c1, c2, rim, Color::rgba(0.49, 0.83, 0.99, 0.11), theme::ACCENT_BRIGHT)
+                let c1 = theme::ACCENT.alpha(0.11 + 0.09 * hov);
+                let c2 = theme::ACCENT_DEEP.alpha(0.09 + 0.08 * hov);
+                let rim = theme::ACCENT.alpha(0.34 + 0.25 * hov);
+                (c1, c2, rim, theme::ACCENT.alpha(0.11), theme::ACCENT_BRIGHT)
             }
             BtnVariant::Circle => {
-                let c1 = Color::rgba(8.0 / 255.0, 11.0 / 255.0, 18.0 / 255.0, 0.74)
-                    .lerp(Color::rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.92), hov);
-                let c2 = Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.74)
-                    .lerp(Color::rgba(12.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0, 0.92), hov);
-                let rim = Color::rgba(1.0, 1.0, 1.0, 0.23)
-                    .lerp(Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.78), hov);
-                let tc = Color::hex(0xE2E8F0).lerp(theme::ACCENT, hov);
+                let c1 = Color::rgba(0.031, 0.043, 0.071, 0.74).lerp(Color::rgba(0.059, 0.090, 0.165, 0.92), hov);
+                let c2 = Color::rgba(0.024, 0.031, 0.055, 0.74).lerp(Color::rgba(0.047, 0.071, 0.125, 0.92), hov);
+                let rim = Color::rgba(1.0, 1.0, 1.0, 0.23).lerp(theme::ACCENT.alpha(0.78), hov);
+                let tc = theme::TEXT_SOFT.lerp(theme::ACCENT, hov);
                 (c1, c2, rim, Color::white(0.14), tc)
             }
             BtnVariant::UtilIcon => {
@@ -215,13 +207,10 @@ pub fn glass_button(
                 (c1, c2, rim, Color::TRANSPARENT, tc)
             }
             BtnVariant::Ghost => {
-                let c1 = Color::rgba(15.0 / 255.0, 20.0 / 255.0, 32.0 / 255.0, 0.68)
-                    .lerp(Color::rgba(32.0 / 255.0, 40.0 / 255.0, 60.0 / 255.0, 0.88), hov);
-                let c2 = Color::rgba(10.0 / 255.0, 14.0 / 255.0, 23.0 / 255.0, 0.74)
-                    .lerp(Color::rgba(20.0 / 255.0, 25.0 / 255.0, 40.0 / 255.0, 0.90), hov);
-                let rim = Color::rgba(1.0, 1.0, 1.0, 0.13)
-                    .lerp(Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.50), hov);
-                (c1, c2, rim, Color::white(0.07), Color::hex(0xE2E8F0))
+                let c1 = Color::rgba(0.059, 0.078, 0.125, 0.68).lerp(Color::rgba(0.125, 0.157, 0.235, 0.88), hov);
+                let c2 = Color::rgba(0.039, 0.055, 0.090, 0.74).lerp(Color::rgba(0.078, 0.098, 0.157, 0.90), hov);
+                let rim = Color::rgba(1.0, 1.0, 1.0, 0.13).lerp(theme::ACCENT.alpha(0.50), hov);
+                (c1, c2, rim, Color::white(0.07), theme::TEXT_SOFT)
             }
         }
     };
@@ -297,10 +286,8 @@ pub fn enlarge_button(ui: &mut Ui, id_salt: impl std::hash::Hash, r: Rect, toolt
     mat.tint = Some(Color::rgba(0.031, 0.043, 0.071, 0.76));
     let _ = ui.glass(id.with("g"), r, corner, mat, false);
     let mut p = ui.painter();
-    let bg = Color::rgba(8.0 / 255.0, 11.0 / 255.0, 18.0 / 255.0, 0.72)
-        .lerp(Color::rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.92), hov);
-    let rim = Color::rgba(1.0, 1.0, 1.0, 0.23)
-        .lerp(Color::rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.78), hov);
+    let bg = Color::rgba(0.031, 0.043, 0.071, 0.72).lerp(Color::rgba(0.059, 0.090, 0.165, 0.92), hov);
+    let rim = Color::rgba(1.0, 1.0, 1.0, 0.23).lerp(theme::ACCENT.alpha(0.78), hov);
     let ic = Color::hex(0xE2E8F0).lerp(theme::ACCENT, hov);
     p.fill(r.shrink(0.5), corner, bg);
     p.stroke(r.shrink(0.5), corner, 1.0, rim);
@@ -346,13 +333,7 @@ pub fn glass_box<R>(ui: &mut Ui, pad: f32, radius: f32, f: impl FnOnce(&mut Ui) 
         let r = Rect::from_min_size(start, vec2(w, h));
         let _ = ui.glass(key.with("surface"), r, Corner::Radius(radius), theme::CARD_GLASS, false);
         let mut p = ui.painter();
-        p.gradient(
-            r,
-            Corner::Radius(radius),
-            Color::rgba(12.0 / 255.0, 16.0 / 255.0, 26.0 / 255.0, 0.42),
-            Color::rgba(9.0 / 255.0, 12.0 / 255.0, 20.0 / 255.0, 0.52),
-            vec2(0.0, 1.0),
-        );
+        p.gradient(r, Corner::Radius(radius), theme::GRAPHITE_2.alpha(0.55), theme::GRAPHITE_1.alpha(0.62), vec2(0.0, 1.0));
         p.fill(
             rect(r.min.x + radius, r.min.y + 1.2, (r.width() - radius * 2.0).max(0.0), 1.0),
             Corner::Radius(0.5),
@@ -403,6 +384,31 @@ pub fn fit_rect(area: Rect, aspect: f32) -> Rect {
     } else {
         Rect::from_center_size(area.center(), vec2(area.height() * aspect, area.height()))
     }
+}
+
+pub fn stagger_appear(ui: &mut Ui, id: Id, index: usize) -> f32 {
+    let seen_key = id.with("stagger-seen");
+    let seen_at: f64 = match ui.ctx.try_get(seen_key) {
+        Some(t) => t,
+        None => {
+            ui.ctx.set(seen_key, ui.ctx.time);
+            ui.ctx.time
+        }
+    };
+    let delay = (index.min(10) as f32) * 0.035;
+    let elapsed = (ui.ctx.time - seen_at) as f32;
+    let target = if elapsed >= delay { 1.0 } else { 0.0 };
+    ui.ctx.animate(id.with("stagger-appear"), target, Tuning::SMOOTH)
+}
+
+pub fn paint_seal(ui: &mut Ui, id_salt: impl std::hash::Hash, center: Vec2, diameter: f32) {
+    let r = Rect::from_center_size(center, Vec2::splat(diameter));
+    let id = ui.make_id(id_salt);
+    let _ = ui.glass(id.with("seal"), r, Corner::Capsule, theme::SEAL, false);
+    let mut p = ui.painter();
+    p.fill(r, Corner::Capsule, theme::ACCENT.alpha(0.30));
+    p.stroke(r.shrink(0.5), Corner::Capsule, 1.2, theme::ACCENT_BRIGHT.alpha(0.85));
+    p.icon(center, diameter * 0.48, Icon::Check, theme::ACCENT_BRIGHT);
 }
 
 pub fn hairline(ui: &mut Ui, width: f32, alpha: f32) {
