@@ -54,6 +54,9 @@ pub enum Event {
         appid: u64,
         result: Result<String, String>,
     },
+    KeyStatusFetched {
+        result: Result<crate::tickets::KeyStatus, String>,
+    },
     PawsRemoveFinished {
         appid: u64,
         result: Result<u64, String>,
@@ -317,6 +320,13 @@ pub fn spawn_paws_remove(net: &Net, appid: u64) {
     net.api(move |em| {
         let result = crate::steam_local::remove_game_via_paws(appid);
         em.emit(Event::PawsRemoveFinished { appid, result });
+    });
+}
+
+pub fn spawn_key_status(net: &Net, api_key: String) {
+    net.api(move |em| {
+        let result = crate::tickets::fetch_key_status(&api_key);
+        em.emit(Event::KeyStatusFetched { result });
     });
 }
 

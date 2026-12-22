@@ -81,6 +81,7 @@ pub struct SteamBro {
     pub profile_open: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
+    pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
     pub steam_running: bool,
 
     pub spotlight_items: Vec<SpotlightItem>,
@@ -136,6 +137,7 @@ impl SteamBro {
             profile_open: false,
             api_key_open: false,
             api_key_input: String::new(),
+            key_status: None,
             steam_running: false,
             spotlight_items: Vec::new(),
             spotlight_index: 0,
@@ -336,6 +338,10 @@ impl SteamBro {
         self.state.api_key = if trimmed.is_empty() { None } else { Some(trimmed) };
         self.state.save();
         self.api_key_open = false;
+        self.key_status = None;
+        if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
+            net::spawn_key_status(net, key);
+        }
         ctx.toast(Some(Icon::Check), "API key saved.".to_string());
     }
 
@@ -629,6 +635,9 @@ impl SteamBro {
                     }
                 }
             }
+            Event::KeyStatusFetched { result } => {
+                self.key_status = Some(result);
+            }
             Event::PawsStatus { appid, installed } => {
                 self.paws_status_pending.remove(&appid);
                 self.paws_status_cache.insert(appid, installed);
@@ -672,6 +681,9 @@ impl App for SteamBro {
         self.load_spotlight();
         self.load_next_discover_batch();
         self.refresh_steam_status();
+        if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
+            net::spawn_key_status(net, key);
+        }
     }
 
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {

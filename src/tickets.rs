@@ -120,3 +120,34 @@ pub fn has_ticket(appid: u64) -> bool {
     let Some(dir) = ticket_cache_dir() else { return false };
     dir.join(format!("ticket_{appid}.yaml")).is_file() && dir.join(format!("encryptedTicket_{appid}.yaml")).is_file()
 }
+
+const KEY_STATUS_ENDPOINT: &str = "https://vesperdownloader.online/api/app/key-status";
+
+#[derive(Clone, Debug)]
+pub struct KeyStatus {
+    pub lifetime: bool,
+    pub expires_at_utc: Option<String>,
+    pub monthly_limit: u64,
+    pub remaining: u64,
+}
+
+/// Read-only check of the stored API key's remaining time/requests - never spends the monthly budget,
+/// unlike the ticket fetch itself.
+pub fn fetch_key_status(api_key: &str) -> Result<KeyStatus, String> {
+    if api_key.trim().is_empty() {
+        return Err("no API key added yet".into());
+    }
+    let body = format!("{{\"key\":\"{}\"}}", api_key.trim().replace('"', ""));
+    let bytes = crate::http::post_with_headers(KEY_STATUS_ENDPOINT, "SteamBro/1.0.7", &[], body.as_bytes(), 10, 64 * 1024)?;
+    let text = String::from_utf8(bytes).map_err(|_| "bad response encoding".to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| "bad response body".to_string())?;
+    if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    Ok(KeyStatus {
+        lifetime: json.get("lifetime").and_then(|v| v.as_bool()).unwrap_or(false),
+        expires_at_utc: json.get("expiresAtUtc").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        monthly_limit: json.get("monthlyLimit").and_then(|v| v.as_u64()).unwrap_or(0),
+        remaining: json.get("remaining").and_then(|v| v.as_u64()).unwrap_or(0),
+    })
+}

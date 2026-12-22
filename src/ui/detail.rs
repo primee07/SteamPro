@@ -395,10 +395,22 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let has_ticket = crate::tickets::has_ticket(appid);
     if !busy && !has_ticket && ay + 12.0 < util_y {
         if has_key {
-            let hint_l = ui.layout_text(
-                "An API key is added - Add Game will also fetch this game's online ticket.",
-                &TextStyle::new(10.5).wrap(aw),
-            );
+            let text = match &app.key_status {
+                Some(Ok(s)) => {
+                    let when = if s.lifetime {
+                        "Lifetime".to_string()
+                    } else {
+                        s.expires_at_utc.clone().unwrap_or_else(|| "unknown expiry".to_string())
+                    };
+                    format!(
+                        "API key active ({when}) - {}/{} requests left this window. Add Game will also fetch this game's ticket.",
+                        s.remaining, s.monthly_limit
+                    )
+                }
+                Some(Err(e)) => format!("API key problem: {e}"),
+                None => "Checking API key status…".to_string(),
+            };
+            let hint_l = ui.layout_text(&text, &TextStyle::new(10.5).wrap(aw));
             ui.painter().text(vec2(ax, ay), &hint_l, theme::TEXT_DIM);
             ay += hint_l.size.y + 10.0;
         } else if ay + 106.0 < util_y {
