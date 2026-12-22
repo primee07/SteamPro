@@ -79,6 +79,8 @@ pub struct SteamBro {
     pub menu_open: bool,
     pub folders_submenu: bool,
     pub profile_open: bool,
+    pub api_key_open: bool,
+    pub api_key_input: String,
     pub steam_running: bool,
 
     pub spotlight_items: Vec<SpotlightItem>,
@@ -132,6 +134,8 @@ impl SteamBro {
             menu_open: false,
             folders_submenu: false,
             profile_open: false,
+            api_key_open: false,
+            api_key_input: String::new(),
             steam_running: false,
             spotlight_items: Vec::new(),
             spotlight_index: 0,
@@ -310,10 +314,29 @@ impl SteamBro {
         self.paws_adding_appid = Some(appid);
         self.paws_error = None;
         self.paws_error_appid = None;
+        let api_key = self.state.api_key.clone().filter(|k| !k.trim().is_empty());
         if let Some(net) = &self.net {
-            net::spawn_paws_add(net, appid, name.to_string());
+            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone());
         }
-        ctx.toast(Some(Icon::Download), format!("Fetching bundle & adding via paws ({appid})…"));
+        let msg = if api_key.is_some() {
+            format!("Fetching bundle & ticket, adding ({appid})…")
+        } else {
+            format!("Fetching bundle & adding via paws ({appid})…")
+        };
+        ctx.toast(Some(Icon::Download), msg);
+    }
+
+    pub fn open_api_key_modal(&mut self) {
+        self.api_key_input = self.state.api_key.clone().unwrap_or_default();
+        self.api_key_open = true;
+    }
+
+    pub fn save_api_key(&mut self, ctx: &mut Context) {
+        let trimmed = self.api_key_input.trim().to_string();
+        self.state.api_key = if trimmed.is_empty() { None } else { Some(trimmed) };
+        self.state.save();
+        self.api_key_open = false;
+        ctx.toast(Some(Icon::Check), "API key saved.".to_string());
     }
 
     pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
@@ -680,13 +703,17 @@ impl App for SteamBro {
             if ctx.input.take_key(Key::Escape) {
                 self.profile_open = false;
             }
+        } else if self.api_key_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.api_key_open = false;
+            }
         } else if self.menu_open {
             if ctx.input.take_key(Key::Escape) {
                 self.menu_open = false;
                 self.folders_submenu = false;
             }
         }
-        if ctx.input.take_key(Key::Enter) && self.lightbox.is_none() && !self.profile_open {
+        if ctx.input.take_key(Key::Enter) && self.lightbox.is_none() && !self.profile_open && !self.api_key_open {
             let term = self.query.trim().to_string();
             if !term.is_empty() {
                 self.submit_search(&term);
@@ -727,6 +754,7 @@ impl App for SteamBro {
 
         ui::topbar::brand_menu(self, ctx);
         ui::topbar::profile_modal(self, ctx);
+        ui::topbar::api_key_modal(self, ctx);
         if self.lightbox.is_some() {
             ui::lightbox::lightbox(self, ctx);
         }

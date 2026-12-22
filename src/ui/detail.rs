@@ -388,8 +388,51 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let st_style = TextStyle::new(11.0).wrap(aw);
     let st_l = ui.layout_text(&status_msg, &st_style);
     ui.painter().text(vec2(ax, ay), &st_l, status_col);
+    ay += st_l.size.y + 10.0;
 
     let util_y = ac_r.max.y - 15.0 - 30.0;
+    let has_key = app.state.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    let has_ticket = crate::tickets::has_ticket(appid);
+    if !busy && !has_ticket && ay + 12.0 < util_y {
+        if has_key {
+            let hint_l = ui.layout_text(
+                "An API key is added - Add Game will also fetch this game's online ticket.",
+                &TextStyle::new(10.5).wrap(aw),
+            );
+            ui.painter().text(vec2(ax, ay), &hint_l, theme::TEXT_DIM);
+            ay += hint_l.size.y + 10.0;
+        } else if ay + 106.0 < util_y {
+            let prompt_r = rect(ax, ay, aw, 56.0);
+            let line_style = TextStyle::new(11.0).wrap(aw - 20.0);
+            let line_l = ui.layout_text(
+                "Want to play online on real servers? Add your API key to download this game's ticket automatically.",
+                &line_style,
+            );
+            {
+                let mut p = ui.painter();
+                p.fill(prompt_r, Corner::Radius(9.0), theme::ACCENT.alpha(0.08));
+                p.stroke(prompt_r.shrink(0.5), Corner::Radius(9.0), 1.0, theme::ACCENT.alpha(0.22));
+                p.text(vec2(prompt_r.min.x + 10.0, prompt_r.min.y + 9.0), &line_l, theme::TEXT);
+            }
+            let key_btn_r = rect(ax, prompt_r.max.y + 8.0, aw, 32.0);
+            if widgets::glass_button(
+                ui,
+                ("det-add-api-key", appid),
+                key_btn_r,
+                "Add API Key",
+                Some(Icon::Link),
+                BtnVariant::Ghost,
+                8.0,
+                true,
+            )
+            .clicked()
+            {
+                app.open_api_key_modal();
+            }
+            ay = key_btn_r.max.y + 10.0;
+        }
+    }
+
     let rm_w = if installed && !busy { 86.0 } else { 0.0 };
     let copy_w = if rm_w > 0.0 { aw - rm_w - 8.0 } else { aw };
     let copy_r = rect(ax, util_y, copy_w, 30.0);

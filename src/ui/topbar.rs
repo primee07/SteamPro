@@ -522,3 +522,79 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
     }
 }
 
+pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
+    if !app.api_key_open {
+        return;
+    }
+    let screen = ctx.screen;
+    let layer = ctx.layer(Id::new("apikey-modal-layer"), Order::Modal);
+    let mut ui = Ui::new(ctx, layer, Id::new("apikey-modal-ui"), screen);
+    ui.spacing = 0.0;
+
+    let scrim = ui.interact(ui.make_id("akm-scrim"), screen, Sense::Click);
+    let pop = ui.ctx.animate_bool(Id::new("akm-pop"), true, Tuning::SMOOTH);
+    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
+    let mut close = scrim.clicked();
+
+    let card_r = {
+        let base = Rect::from_center_size(screen.center(), vec2(440.0, 236.0));
+        Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
+    };
+    let _ = ui.glass(Id::new("akm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
+    let _ = ui.interact(ui.make_id("akm-block"), card_r, Sense::Hover);
+
+    let title_l = ui.layout_text("Add API Key", &TextStyle::new(14.0).weight(Weight::Bold));
+    let msg_style = TextStyle::new(12.0).wrap(card_r.width() - 64.0);
+    let msg_l = ui.layout_text(
+        "Paste the API key Vesper gave you. It unlocks downloading tickets for games that need to run on real online servers.",
+        &msg_style,
+    );
+
+    {
+        let mut p = ui.painter();
+        p.opacity = pop;
+        p.gradient(
+            card_r,
+            Corner::Radius(13.0),
+            Color::rgba(16.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, 0.68),
+            Color::rgba(8.0 / 255.0, 9.0 / 255.0, 13.0 / 255.0, 0.74),
+            vec2(0.0, 1.0),
+        );
+        p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+
+        let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
+        widgets::paint_logo(&mut p, logo_r);
+        p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT);
+
+        p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
+        p.text(vec2(card_r.min.x + 20.0, card_r.min.y + 62.0), &msg_l, theme::TEXT_DIM);
+    }
+
+    let input_r = rect(card_r.min.x + 20.0, card_r.min.y + 118.0, card_r.width() - 40.0, 34.0);
+    let _ = ui.in_rect("akm-input-edit", input_r, |ui| {
+        ui.add(
+            TextEdit::new(&mut app.api_key_input)
+                .hint("vsp_user_...")
+                .width(input_r.width()),
+        )
+    });
+
+    let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
+    if widgets::glass_button(&mut ui, "akm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
+        close = true;
+    }
+    let save_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+    let cancel_r = rect(save_r.min.x - 8.0 - 82.0, save_r.min.y, 82.0, 34.0);
+    if widgets::glass_button(&mut ui, "akm-cancel", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {
+        close = true;
+    }
+    if widgets::glass_button(&mut ui, "akm-save", save_r, "Save", Some(Icon::Check), BtnVariant::Primary, 8.0, true).clicked() {
+        app.save_api_key(ui.ctx);
+        return;
+    }
+
+    if close {
+        app.api_key_open = false;
+    }
+}
+

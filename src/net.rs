@@ -298,9 +298,17 @@ pub fn spawn_detail(net: &Net, seq: u64, appid: u64) {
     });
 }
 
-pub fn spawn_paws_add(net: &Net, appid: u64, name: String) {
+pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>) {
     net.api(move |em| {
-        let result = crate::steam_local::add_game_via_paws(appid, &name);
+        let result = crate::steam_local::add_game_via_paws(appid, &name).map(|msg| {
+            match &api_key {
+                Some(key) => match crate::tickets::fetch_and_install(appid, key) {
+                    Ok(t) => format!("{msg} {t}"),
+                    Err(e) => format!("{msg} (ticket not installed: {e})"),
+                },
+                None => msg,
+            }
+        });
         em.emit(Event::PawsAddFinished { appid, result });
     });
 }

@@ -10,6 +10,7 @@ mod steam;
 mod steam_local;
 mod store;
 mod theme;
+mod tickets;
 mod ui;
 
 use std::fs;

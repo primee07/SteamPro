@@ -62,6 +62,8 @@ pub struct State {
     pub recent: Vec<SavedGame>,
     #[serde(default)]
     pub performance: PerfMode,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 const STATE_FILE: &str = "state.json";
