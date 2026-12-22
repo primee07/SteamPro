@@ -1,0 +1,477 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+pub struct LuaBundle {
+    pub app_ids: Vec<u64>,
+    pub decryption_keys: BTreeMap<u64, String>,
+    pub manifest_ids: BTreeMap<u64, u64>,
+    pub app_tokens: BTreeMap<u64, u64>,
+    pub dlc_names: BTreeMap<u64, String>,
+}
+
+fn matching_paren(text: &[u8], open_i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    let mut i = open_i;
+    while i < text.len() {
+        let ch = text[i];
+        if quote != 0 {
+            if ch == b'\\' && i + 1 < text.len() {
+                i += 2;
+                continue;
+            }
+            if ch == quote {
+                quote = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            quote = ch;
+        } else if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut quote: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if quote != 0 {
+            buf.push(ch as char);
+            if ch == b'\\' && i + 1 < bytes.len() {
+                buf.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if ch == quote {
+                quote = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            quote = ch;
+            buf.push(ch as char);
+        } else if ch == b',' {
+            parts.push(std::mem::take(&mut buf));
+        } else {
+            buf.push(ch as char);
+        }
+        i += 1;
+    }
+    parts.push(buf);
+    parts
+        .into_iter()
+        .map(|p| p.trim().trim_matches('"').trim_matches('\'').trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn is_hex_key(s: &str) -> bool {
+    s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Parses a GreenLuma/SLSsteam-style lua unlocker file: `addappid(id[,flag][,"key"])`,
+/// `setmanifestid(depot, manifestid)`, `addtoken(appid, token)`, `setdepotkey(depot, "key")`,
+/// `adddlc(parent, dlc, "name")` - same command set and argument shape paws' own lua.py parses.
+pub fn parse_lua(text: &str) -> LuaBundle {
+    let mut bundle = LuaBundle {
+        app_ids: Vec::new(),
+        decryption_keys: BTreeMap::new(),
+        manifest_ids: BTreeMap::new(),
+        app_tokens: BTreeMap::new(),
+        dlc_names: BTreeMap::new(),
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        let is_ident_start = ch.is_ascii_alphabetic() || ch == b'_';
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+        if is_ident_start && prev_ok {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'(' {
+                if let Some(close) = matching_paren(bytes, k) {
+                    let command = text[start..j].to_ascii_lowercase();
+                    let args_str = &text[k + 1..close];
+                    let args = split_args(args_str);
+                    match command.as_str() {
+                        "setdepotkey" => {
+                            if args.len() >= 2 && is_hex_key(&args[args.len() - 1]) {
+                                if let Ok(depot) = args[0].parse::<u64>() {
+                                    bundle.decryption_keys.insert(depot, args[args.len() - 1].to_lowercase());
+                                }
+                            }
+                        }
+                        "addappid" | "addapptoken" => {
+                            if let Ok(app_id) = args.first().map(|s| s.as_str()).unwrap_or("").parse::<u64>() {
+                                bundle.app_ids.push(app_id);
+                                if args.len() >= 2 && is_hex_key(&args[args.len() - 1]) {
+                                    bundle.decryption_keys.insert(app_id, args[args.len() - 1].to_lowercase());
+                                }
+                            }
+                        }
+                        "addtoken" => {
+                            if args.len() >= 2 {
+                                if let (Ok(a), Ok(t)) = (args[0].parse::<u64>(), args[1].parse::<u64>()) {
+                                    bundle.app_tokens.insert(a, t);
+                                }
+                            }
+                        }
+                        "setmanifestid" => {
+                            if args.len() >= 2 {
+                                if let (Ok(d), Ok(m)) = (args[0].parse::<u64>(), args[1].parse::<u64>()) {
+                                    bundle.manifest_ids.insert(d, m);
+                                }
+                            }
+                        }
+                        "adddlc" | "adddlcname" => {
+                            let ids: Vec<&String> = args.iter().filter(|a| a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty()).collect();
+                            if ids.len() >= 2 {
+                                let name = args.iter().find(|a| !a.chars().all(|c| c.is_ascii_digit()));
+                                if let Ok(dlc) = ids[ids.len() - 1].parse::<u64>() {
+                                    bundle.dlc_names.entry(dlc).or_insert_with(|| name.cloned().unwrap_or_default());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    bundle.app_ids.sort_unstable();
+    bundle.app_ids.dedup();
+    bundle
+}
+
+/// `%AppData%\SLSCrackSteam\config.yaml` first, `%AppData%\SLSsteam\config.yaml` as the legacy
+/// fallback - same order paws' own `crack_steam_config()` resolves, so both tools agree on which
+/// file is live.
+pub fn find_config_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let primary = PathBuf::from(&appdata).join("SLSCrackSteam").join("config.yaml");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let legacy = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+fn read_lines(path: &PathBuf) -> std::io::Result<Vec<String>> {
+    let text = fs::read_to_string(path)?;
+    Ok(text.lines().map(|l| l.to_string()).collect())
+}
+
+fn write_lines(path: &PathBuf, lines: &[String]) -> std::io::Result<()> {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    fs::write(path, text)
+}
+
+fn section_header_index(lines: &[String], section: &str) -> Option<usize> {
+    lines.iter().position(|l| {
+        let trimmed = l.trim_end();
+        trimmed == format!("{section}:") || trimmed.starts_with(&format!("{section}: ["))
+    })
+}
+
+fn block_end(lines: &[String], header: usize) -> usize {
+    let mut i = header + 1;
+    while i < lines.len() {
+        let l = &lines[i];
+        if l.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if !l.starts_with(' ') && !l.starts_with('\t') {
+            return i;
+        }
+        i += 1;
+    }
+    lines.len()
+}
+
+fn open_inline_block(lines: &mut Vec<String>, header: usize) {
+    let line = lines[header].clone();
+    let (key, rest) = line.split_once(':').unwrap_or((&line, ""));
+    let value = rest.split("#").next().unwrap_or("").trim();
+    if !(value.starts_with('[') && value.ends_with(']')) {
+        return;
+    }
+    let items: Vec<String> = value[1..value.len() - 1]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut replacement = vec![format!("{key}:")];
+    replacement.extend(items.into_iter().map(|it| format!("  - {it}")));
+    lines.splice(header..header + 1, replacement);
+}
+
+/// id-only block (`AppIds`/`AdditionalApps`/`AdditionalDepots`): `  - {id} # {name}`.
+fn ensure_list_entry(lines: &mut Vec<String>, section: &str, id: u64, name: &str) -> bool {
+    let rendered = format!("  - {id} # {name}");
+    match section_header_index(lines, section) {
+        None => {
+            if let Some(last) = lines.last() {
+                if !last.trim().is_empty() {
+                    lines.push(String::new());
+                }
+            }
+            lines.push(format!("{section}:"));
+            lines.push(rendered);
+            true
+        }
+        Some(header) => {
+            open_inline_block(lines, header);
+            let end = block_end(lines, header);
+            let needle = id.to_string();
+            for l in &lines[header + 1..end] {
+                let t = l.trim_start();
+                if let Some(stripped) = t.strip_prefix('-') {
+                    let item = stripped.trim().split('#').next().unwrap_or("").trim();
+                    if item == needle {
+                        return false;
+                    }
+                }
+            }
+            lines.insert(header + 1, rendered);
+            true
+        }
+    }
+}
+
+/// `id: value` map block (`DecryptionKeys`/`ManifestIds`/`AppTokens`).
+fn ensure_map_entry(lines: &mut Vec<String>, section: &str, id: u64, rendered_value: &str) -> bool {
+    let rendered = format!("  {id}: {rendered_value}");
+    match section_header_index(lines, section) {
+        None => {
+            if let Some(last) = lines.last() {
+                if !last.trim().is_empty() {
+                    lines.push(String::new());
+                }
+            }
+            lines.push(format!("{section}:"));
+            lines.push(rendered);
+            true
+        }
+        Some(header) => {
+            open_inline_block(lines, header);
+            let end = block_end(lines, header);
+            let needle = format!("{id}:");
+            for l in &lines[header + 1..end] {
+                if l.trim_start().starts_with(&needle) {
+                    return false;
+                }
+            }
+            lines.insert(header + 1, rendered);
+            true
+        }
+    }
+}
+
+fn ensure_dlc_entry(lines: &mut Vec<String>, appid: u64, dlc: u64, name: &str) -> bool {
+    let section = "DlcData";
+    let key_line = format!("{appid}:");
+    let item_line = format!("    {dlc}: \"{name}\"");
+    match section_header_index(lines, section) {
+        None => {
+            if let Some(last) = lines.last() {
+                if !last.trim().is_empty() {
+                    lines.push(String::new());
+                }
+            }
+            lines.push(format!("{section}:"));
+            lines.push(format!("  {key_line}"));
+            lines.push(item_line);
+            true
+        }
+        Some(header) => {
+            open_inline_block(lines, header);
+            let end = block_end(lines, header);
+            let child_key = format!("  {key_line}");
+            if let Some(at) = lines[header + 1..end].iter().position(|l| l.trim_end() == child_key.trim_end()).map(|p| p + header + 1) {
+                let mut child_end = at + 1;
+                while child_end < end && lines[child_end].starts_with("    ") {
+                    if lines[child_end].trim_start().starts_with(&format!("{dlc}:")) {
+                        return false;
+                    }
+                    child_end += 1;
+                }
+                lines.insert(child_end, item_line);
+            } else {
+                lines.insert(header + 1, item_line);
+                lines.insert(header + 1, child_key);
+            }
+            true
+        }
+    }
+}
+
+fn ensure_scalar_yes(lines: &mut Vec<String>, key: &str) {
+    if let Some(i) = lines.iter().position(|l| l.trim_start().starts_with(&format!("{key}:"))) {
+        lines[i] = format!("{key}: yes");
+    } else {
+        lines.push(format!("{key}: yes"));
+    }
+}
+
+/// Writes a parsed lua bundle straight into config.yaml, replicating paws' own surgical line
+/// editor (append-after-header, duplicate-by-id skip, same section item formats as
+/// `paws/data/sls_sections.json`). SLS Steam's own `KeyCache::sync()` reconciles DecryptionKeys
+/// into Steam's config.vdf on the next load/launch, so this never has to touch config.vdf itself.
+pub fn add_game_native(appid: u64, name: &str, lua_text: &str) -> Result<String, String> {
+    let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
+    let bundle = parse_lua(lua_text);
+    if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
+        return Err("no addappid()/setdepotkey() calls found in this bundle".to_string());
+    }
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+
+    let depot_ids: std::collections::HashSet<u64> = bundle
+        .manifest_ids
+        .keys()
+        .copied()
+        .chain(bundle.decryption_keys.keys().copied().filter(|id| *id != appid))
+        .collect();
+    let real_apps: Vec<u64> = if bundle.app_ids.is_empty() {
+        vec![appid]
+    } else {
+        bundle.app_ids.iter().copied().filter(|a| !depot_ids.contains(a) || *a == appid).collect()
+    };
+
+    let mut added = 0usize;
+    for a in &real_apps {
+        if ensure_list_entry(&mut lines, "AdditionalApps", *a, name) {
+            added += 1;
+        }
+    }
+    ensure_scalar_yes(&mut lines, "UseWhitelist");
+    for a in &real_apps {
+        if ensure_list_entry(&mut lines, "AppIds", *a, name) {
+            added += 1;
+        }
+    }
+    for depot in bundle.decryption_keys.keys() {
+        if *depot != appid && ensure_list_entry(&mut lines, "AdditionalDepots", *depot, name) {
+            added += 1;
+        }
+    }
+    for (depot, key) in &bundle.decryption_keys {
+        if ensure_map_entry(&mut lines, "DecryptionKeys", *depot, &format!("\"{key}\" # {name}")) {
+            added += 1;
+        }
+    }
+    for (depot, manifest) in &bundle.manifest_ids {
+        if ensure_map_entry(&mut lines, "ManifestIds", *depot, &format!("{manifest} # {name}")) {
+            added += 1;
+        }
+    }
+    for (app, token) in &bundle.app_tokens {
+        if ensure_map_entry(&mut lines, "AppTokens", *app, &format!("{token} # {name}")) {
+            added += 1;
+        }
+    }
+    for (dlc, dname) in &bundle.dlc_names {
+        if ensure_dlc_entry(&mut lines, appid, *dlc, dname) {
+            added += 1;
+        }
+    }
+
+    if added == 0 {
+        return Ok("Already added.".to_string());
+    }
+    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    Ok(format!("Added ({added} entries)."))
+}
+
+fn remove_id_from_list(lines: &mut Vec<String>, section: &str, id: u64) -> u64 {
+    let Some(header) = section_header_index(lines, section) else { return 0 };
+    let end = block_end(lines, header);
+    let needle = id.to_string();
+    let mut removed = 0u64;
+    let mut i = header + 1;
+    while i < end.min(lines.len()) {
+        let t = lines[i].trim_start();
+        let is_match = t.strip_prefix('-').map(|rest| rest.trim().split('#').next().unwrap_or("").trim() == needle).unwrap_or(false)
+            || t.starts_with(&format!("{needle}:"));
+        if is_match {
+            lines.remove(i);
+            removed += 1;
+            continue;
+        }
+        i += 1;
+    }
+    removed
+}
+
+/// Removes every row this appid could own across the sections `add_game_native` writes to.
+/// Depot-scoped sections (keyed by depot id, not appid) are left alone on purpose, same as a
+/// plain appid-based remove in paws itself - a depot key shared with another still-added game
+/// must not disappear just because this one did.
+pub fn remove_game_native(appid: u64) -> Result<u64, String> {
+    let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+    let mut removed = 0u64;
+    removed += remove_id_from_list(&mut lines, "AdditionalApps", appid);
+    removed += remove_id_from_list(&mut lines, "AppIds", appid);
+    if let Some(header) = section_header_index(&lines, "DlcData") {
+        let end = block_end(&lines, header);
+        let key = format!("{appid}:");
+        if let Some(at) = lines[header + 1..end].iter().position(|l| l.trim_start() == key).map(|p| p + header + 1) {
+            let mut child_end = at + 1;
+            while child_end < end && lines[child_end].starts_with("    ") {
+                child_end += 1;
+            }
+            lines.drain(at..child_end);
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    Ok(removed)
+}
+
+pub fn has_game_native(appid: u64) -> Option<bool> {
+    let path = find_config_path()?;
+    let lines = read_lines(&path).ok()?;
+    for section in ["AdditionalApps", "AppIds"] {
+        if let Some(header) = section_header_index(&lines, section) {
+            let end = block_end(&lines, header);
+            let needle = appid.to_string();
+            for l in &lines[header + 1..end] {
+                if let Some(rest) = l.trim_start().strip_prefix('-') {
+                    if rest.trim().split('#').next().unwrap_or("").trim() == needle {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+    }
+    Some(false)
+}

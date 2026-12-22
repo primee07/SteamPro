@@ -363,9 +363,14 @@ fn is_valid_payload(data: &[u8]) -> bool {
     !text.contains("<html") && !text.contains("404 not found") && !stripped.starts_with('{')
 }
 
-/// Checks via `paws --no-update remove <appid> --dry-run` whether `appid` is
-/// currently managed/added by `paws`.
+/// Checks whether `appid` is currently added, straight from config.yaml when it can be found -
+/// the same answer `paws remove --dry-run` gives, without paying a python interpreter start for
+/// every row a library view asks about. Falls back to asking paws itself only when the config
+/// can't be located at all (a steam/SLSsteam layout paws itself might still resolve differently).
 pub fn has_game_via_paws(appid: u64) -> bool {
+    if let Some(answer) = crate::paws_config::has_game_native(appid) {
+        return answer;
+    }
     let out = paws_command()
         .args(["--no-update", "remove", &appid.to_string(), "--dry-run"])
         .output();
@@ -376,11 +381,20 @@ pub fn has_game_via_paws(appid: u64) -> bool {
     stdout.contains("would remove:")
 }
 
-/// Fetches the game's Lua/manifest bundle from SteamBro's mirror APIs, writes
-/// it to a temporary file, and installs it using the `paws` CLI:
-/// `paws --no-update add --file <tmp> --name <name> --json`.
+/// Fetches the game's Lua/manifest bundle from SteamBro's mirror APIs. A plain `.lua` bundle is
+/// written straight into config.yaml natively (see `paws_config`) - no process spawn at all. A
+/// `.zip` bundle still goes through the `paws` CLI: SteamBro ships fully vendored/offline and has
+/// no zip/inflate crate to extract one itself.
 pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> {
     let (data, ext) = fetch_game_bundle(appid)?;
+    if ext == "lua" {
+        if let Ok(text) = String::from_utf8(data.clone()) {
+            match crate::paws_config::add_game_native(appid, game_name, &text) {
+                Ok(msg) => return Ok(msg),
+                Err(_) => { /* fall through to paws CLI below */ }
+            }
+        }
+    }
     let tmp_path = std::env::temp_dir().join(format!("steambro_paws_{appid}.{ext}"));
     fs::write(&tmp_path, &data).map_err(|e| format!("Failed to stage bundle: {e}"))?;
 
@@ -441,9 +455,12 @@ pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> 
     Ok("Added via paws.".to_string())
 }
 
-/// Removes a game via the `paws` CLI:
-/// `paws --no-update remove <appid> --json`.
+/// Removes a game straight from config.yaml when it's found there, falling back to the `paws`
+/// CLI (`paws --no-update remove <appid> --json`) when it isn't - same reasoning as the add path.
 pub fn remove_game_via_paws(appid: u64) -> Result<u64, String> {
+    if crate::paws_config::find_config_path().is_some() {
+        return crate::paws_config::remove_game_native(appid);
+    }
     let output = paws_command()
         .args(["--no-update", "remove", &appid.to_string(), "--json"])
         .output()
