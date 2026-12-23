@@ -282,9 +282,18 @@ fn ensure_map_entry(lines: &mut Vec<String>, section: &str, id: u64, rendered_va
             open_inline_block(lines, header);
             let end = block_end(lines, header);
             let needle = format!("{id}:");
-            for l in &lines[header + 1..end] {
-                if l.trim_start().starts_with(&needle) {
-                    return false;
+            // a re-add (the user clicking Add again on an already-added game, or a newer bundle
+            // for the same game) can carry a genuinely different key/manifest id than what's
+            // already here - skipping it silently kept the game stuck on stale data instead of
+            // actually refreshing it, so an existing row with different content gets replaced,
+            // not left alone.
+            for i in header + 1..end {
+                if lines[i].trim_start().starts_with(&needle) {
+                    if lines[i].trim_end() == rendered.trim_end() {
+                        return false;
+                    }
+                    lines[i] = rendered;
+                    return true;
                 }
             }
             lines.insert(header + 1, rendered);
@@ -315,9 +324,14 @@ fn ensure_dlc_entry(lines: &mut Vec<String>, appid: u64, dlc: u64, name: &str) -
             let child_key = format!("  {key_line}");
             if let Some(at) = lines[header + 1..end].iter().position(|l| l.trim_end() == child_key.trim_end()).map(|p| p + header + 1) {
                 let mut child_end = at + 1;
+                let needle = format!("{dlc}:");
                 while child_end < end && lines[child_end].starts_with("    ") {
-                    if lines[child_end].trim_start().starts_with(&format!("{dlc}:")) {
-                        return false;
+                    if lines[child_end].trim_start().starts_with(&needle) {
+                        if lines[child_end].trim_end() == item_line.trim_end() {
+                            return false;
+                        }
+                        lines[child_end] = item_line;
+                        return true;
                     }
                     child_end += 1;
                 }
