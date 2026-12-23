@@ -214,10 +214,6 @@ mod imp {
                 &mut status_len,
                 std::ptr::null_mut(),
             );
-            if !(200..300).contains(&status) {
-                return Err(format!("HTTP {status}"));
-            }
-
             let mut out: Vec<u8> = Vec::new();
             let mut chunk = vec![0u8; 32 * 1024];
             loop {
@@ -238,6 +234,17 @@ mod imp {
                 if out.len() > max_bytes {
                     return Err("response too large".into());
                 }
+            }
+            // a non-2xx response's body often carries the real, specific error (an api's own json
+            // {"error": "..."}) - keep it in the error string instead of collapsing to "HTTP 502"
+            // and losing the one piece of information a caller could actually act on.
+            if !(200..300).contains(&status) {
+                let body_text = String::from_utf8_lossy(&out);
+                return Err(if body_text.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {}", body_text.trim())
+                });
             }
             if out.is_empty() {
                 return Err("empty response".into());

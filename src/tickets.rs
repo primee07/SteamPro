@@ -30,7 +30,17 @@ pub fn fetch_and_install(appid: u64, api_key: &str) -> Result<String, String> {
         body.as_bytes(),
         75,
         16 * 1024 * 1024,
-    )?;
+    )
+    .map_err(|e| {
+        // "no owning account found" is the bot's own wording for "nobody in the pool owns this
+        // game, so no ticket can ever be minted for it" - a different, final answer from a
+        // transient network/auth failure, worth its own clear message instead of a raw http error.
+        if e.contains("no owning account found") {
+            "Game is not available for tickets.".to_string()
+        } else {
+            e
+        }
+    })?;
 
     let work = std::env::temp_dir().join(format!("steambro_tickets_{appid}"));
     let _ = std::fs::remove_dir_all(&work);
