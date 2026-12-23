@@ -83,6 +83,8 @@ pub struct SteamBro {
     pub api_key_open: bool,
     pub api_key_input: String,
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
+    pub settings_open: bool,
+    pub settings_fields: HashMap<String, String>,
     pub steam_running: bool,
     pub active_steamid: Option<String>,
     pub local_accounts: Vec<steam_local::LocalAccount>,
@@ -155,6 +157,8 @@ impl SteamBro {
             api_key_open: false,
             api_key_input: String::new(),
             key_status: None,
+            settings_open: false,
+            settings_fields: HashMap::new(),
             steam_running: false,
             active_steamid,
             local_accounts,
@@ -459,6 +463,46 @@ impl SteamBro {
         self.api_key_open = false;
         self.key_status = None;
         ctx.toast(Some(Icon::Trash), "API key removed.".to_string());
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.menu_open = false;
+        self.profile_menu_open = false;
+    }
+
+    pub fn setting_field(&mut self, key: &'static str, default: &str) -> String {
+        self.settings_fields
+            .entry(key.to_string())
+            .or_insert_with(|| crate::paws_config::get_scalar(key).unwrap_or_else(|| default.to_string()))
+            .clone()
+    }
+
+    pub fn setting_bool(&self, key: &'static str, default_yes: bool) -> bool {
+        match crate::paws_config::get_scalar(key) {
+            Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on"),
+            None => default_yes,
+        }
+    }
+
+    pub fn toggle_setting_bool(&mut self, ctx: &mut Context, key: &'static str, default_yes: bool) {
+        let next = if self.setting_bool(key, default_yes) { "no" } else { "yes" };
+        match crate::paws_config::set_scalar(key, next) {
+            Ok(_) => ctx.toast(Some(Icon::Check), format!("{key} set to {next}.")),
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
+    pub fn save_setting_field(&mut self, ctx: &mut Context, key: &'static str) {
+        let value = self.settings_fields.get(key).cloned().unwrap_or_default();
+        match crate::paws_config::set_scalar(key, &value) {
+            Ok(_) => ctx.toast(Some(Icon::Check), format!("{key} saved.")),
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
+    pub fn setting_rows(&self, section: &'static str) -> usize {
+        crate::paws_config::count_section_rows(section)
     }
 
     pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
@@ -837,6 +881,10 @@ impl App for SteamBro {
             if ctx.input.take_key(Key::Escape) {
                 self.api_key_open = false;
             }
+        } else if self.settings_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.settings_open = false;
+            }
         } else if self.profile_menu_open {
             if ctx.input.take_key(Key::Escape) {
                 self.profile_menu_open = false;
@@ -850,6 +898,7 @@ impl App for SteamBro {
             && self.lightbox.is_none()
             && !self.cracksteam_open
             && !self.api_key_open
+            && !self.settings_open
             && !self.profile_menu_open
         {
             let term = self.query.trim().to_string();
@@ -894,6 +943,7 @@ impl App for SteamBro {
         ui::topbar::profile_menu(self, ctx);
         ui::topbar::cracksteam_modal(self, ctx);
         ui::topbar::api_key_modal(self, ctx);
+        ui::settings::settings_modal(self, ctx);
         if self.lightbox.is_some() {
             ui::lightbox::lightbox(self, ctx);
         }

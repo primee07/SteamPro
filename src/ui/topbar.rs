@@ -316,7 +316,7 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     let menu_x = 18.0;
     let menu_y = TOPBAR_H + 4.0 + (1.0 - pop) * 6.0;
     let menu_w = 220.0;
-    let menu_h = 184.0;
+    let menu_h = 222.0;
     let menu_r = rect(menu_x, menu_y, menu_w, menu_h);
 
     let _ = ui.glass(Id::new("bm-glass"), menu_r, Corner::Radius(12.0), theme::PANEL, true);
@@ -389,6 +389,19 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
             store::PerfMode::Off => store::PerfMode::Auto,
         };
         app.state.save();
+    }
+    y += 38.0;
+
+    if menu_row(
+        &mut ui,
+        "bm-settings",
+        rect(menu_x + 6.0, y, menu_w - 12.0, 34.0),
+        "Settings",
+        Some(Icon::Gear),
+        false,
+    ) {
+        app.open_settings();
+        close = true;
     }
     y += 38.0;
 

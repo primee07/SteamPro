@@ -353,6 +353,96 @@ fn ensure_scalar_yes(lines: &mut Vec<String>, key: &str) {
     }
 }
 
+fn top_level_scalar_index(lines: &[String], key: &str) -> Option<usize> {
+    let needle = format!("{key}:");
+    lines.iter().position(|l| !l.starts_with(' ') && !l.starts_with('\t') && l.starts_with(&needle))
+}
+
+fn render_scalar_value(value: &str) -> String {
+    if value.is_empty() {
+        return "\"\"".to_string();
+    }
+    let starts_special = value
+        .chars()
+        .next()
+        .map(|c| "-?:,[]{}#&*!|>'\"%@`".contains(c))
+        .unwrap_or(false);
+    let needs_quotes = value.contains(": ")
+        || value.trim_end().ends_with(':')
+        || value.contains(" #")
+        || value != value.trim()
+        || starts_special;
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn unquote_scalar(value: &str) -> String {
+    let text = value.trim();
+    if text.len() >= 2 {
+        let first = text.chars().next().unwrap();
+        let last = text.chars().last().unwrap();
+        if first == last && (first == '"' || first == '\'') {
+            let body = &text[first.len_utf8()..text.len() - last.len_utf8()];
+            if first == '"' {
+                return body.replace("\\\"", "\"").replace("\\\\", "\\");
+            }
+            return body.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Counts the data rows under a list/map section header (`AppIds`, `DlcData`, `CDKeys`, ...), for
+/// a read-only "N rows" display instead of a full per-row editor.
+pub fn count_section_rows(section: &str) -> usize {
+    let Some(path) = find_config_path() else { return 0 };
+    let Ok(lines) = read_lines(&path) else { return 0 };
+    let Some(header) = section_header_index(&lines, section) else { return 0 };
+    let header_line = lines[header].trim_end();
+    if let Some(inline) = header_line.split_once(':').map(|(_, v)| v.trim()) {
+        if inline.starts_with('[') && inline.ends_with(']') {
+            let inner = &inline[1..inline.len() - 1];
+            return inner.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).count();
+        }
+    }
+    let end = block_end(&lines, header);
+    lines[header + 1..end].iter().filter(|l| !l.trim().is_empty()).count()
+}
+
+/// Reads a single top-level scalar field (`FakeWalletBalance`, `SafeMode`, ...) straight out of
+/// config.yaml, unquoting it the same way paws' own YAML reader would.
+pub fn get_scalar(key: &str) -> Option<String> {
+    let path = find_config_path()?;
+    let lines = read_lines(&path).ok()?;
+    let i = top_level_scalar_index(&lines, key)?;
+    let rest = lines[i].splitn(2, ':').nth(1)?;
+    let value_part = rest.split(" #").next().unwrap_or("").trim();
+    Some(unquote_scalar(value_part))
+}
+
+/// Writes a single top-level scalar field, replicating paws' `scalars.py::_render_value` quoting
+/// rules exactly so SLSsteam's own yaml reader keeps booleans/numbers typed instead of them
+/// turning into quoted strings.
+pub fn set_scalar(key: &str, value: &str) -> Result<bool, String> {
+    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+    let rendered = format!("{key}: {}", render_scalar_value(value));
+    match top_level_scalar_index(&lines, key) {
+        Some(i) => {
+            if lines[i].trim_end() == rendered.trim_end() {
+                return Ok(false);
+            }
+            lines[i] = rendered;
+        }
+        None => lines.push(rendered),
+    }
+    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    Ok(true)
+}
+
 /// Writes a parsed lua bundle straight into config.yaml, replicating paws' own surgical line
 /// editor (append-after-header, duplicate-by-id skip, same section item formats as
 /// `paws/data/sls_sections.json`). SLS Steam's own `KeyCache::sync()` reconciles DecryptionKeys

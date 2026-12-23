@@ -222,6 +222,12 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     println!("wrote 08-cracksteam.png");
     app.cracksteam_open = false;
 
+    app.open_settings();
+    settle(&mut host, &mut app, 45);
+    write_png(&host, &dir.join("09-settings.png"))?;
+    println!("wrote 09-settings.png");
+    app.settings_open = false;
+
     app.open_detail(1245620, "ELDEN RING");
     wait_detail(&mut host, &mut app, 1245620, 20.0);
     app.open_lightbox(1245620, 0);
