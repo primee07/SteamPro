@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct LuaBundle {
     pub app_ids: Vec<u64>,
@@ -344,6 +344,19 @@ fn ensure_scalar_yes(lines: &mut Vec<String>, key: &str) {
 /// `paws/data/sls_sections.json`). SLS Steam's own `KeyCache::sync()` reconciles DecryptionKeys
 /// into Steam's config.vdf on the next load/launch, so this never has to touch config.vdf itself.
 pub fn add_game_native(appid: u64, name: &str, lua_text: &str) -> Result<String, String> {
+    add_bundle_native(appid, name, lua_text, &[], None)
+}
+
+/// Same as `add_game_native`, but also copies every `.manifest` file in `manifest_files` into
+/// Steam's depotcache - the part paws' own install does that a bare lua-text write can't, since a
+/// `.manifest` is binary and has nothing to do with config.yaml.
+pub fn add_bundle_native(
+    appid: u64,
+    name: &str,
+    lua_text: &str,
+    manifest_files: &[PathBuf],
+    steam_root: Option<&Path>,
+) -> Result<String, String> {
     let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
     let bundle = parse_lua(lua_text);
     if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
@@ -401,11 +414,29 @@ pub fn add_game_native(appid: u64, name: &str, lua_text: &str) -> Result<String,
         }
     }
 
-    if added == 0 {
+    let mut copied = 0usize;
+    if let Some(root) = steam_root {
+        for src in manifest_files {
+            let Some(filename) = src.file_name() else { continue };
+            let mut ok_once = false;
+            for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
+                if fs::create_dir_all(&dir).is_ok() && fs::copy(src, dir.join(filename)).is_ok() {
+                    ok_once = true;
+                }
+            }
+            if ok_once {
+                copied += 1;
+            }
+        }
+    }
+
+    if added == 0 && copied == 0 {
         return Ok("Already added.".to_string());
     }
-    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
-    Ok(format!("Added ({added} entries)."))
+    if added > 0 {
+        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    }
+    Ok(format!("Added ({added} config entries, {copied} manifest file(s))."))
 }
 
 fn remove_id_from_list(lines: &mut Vec<String>, section: &str, id: u64) -> u64 {

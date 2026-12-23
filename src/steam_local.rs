@@ -381,20 +381,45 @@ pub fn has_game_via_paws(appid: u64) -> bool {
     stdout.contains("would remove:")
 }
 
-/// Fetches the game's Lua/manifest bundle from SteamBro's mirror APIs. A plain `.lua` bundle is
-/// written straight into config.yaml natively (see `paws_config`) - no process spawn at all. A
-/// `.zip` bundle still goes through the `paws` CLI: SteamBro ships fully vendored/offline and has
-/// no zip/inflate crate to extract one itself.
+/// Fetches the game's Lua/manifest bundle from SteamBro's mirror APIs and writes it straight into
+/// config.yaml natively (see `paws_config`) - no `paws` process spawn at all, for either a plain
+/// `.lua` or a `.zip` bundle (extracted with the vendored 7za, see `sevenzip`). Only falls back to
+/// the `paws` CLI if config.yaml can't be found at all, same as `has_game`/`remove_game`.
 pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> {
     let (data, ext) = fetch_game_bundle(appid)?;
-    if ext == "lua" {
-        if let Ok(text) = String::from_utf8(data.clone()) {
-            match crate::paws_config::add_game_native(appid, game_name, &text) {
-                Ok(msg) => return Ok(msg),
-                Err(_) => { /* fall through to paws CLI below */ }
+    let steam_root = resolve_steam_path(None);
+    let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
+
+    if crate::paws_config::find_config_path().is_some() {
+        if ext == "lua" {
+            let text = String::from_utf8(data).map_err(|_| "bundle isn't valid utf-8 lua text".to_string())?;
+            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root);
+        }
+        let work = std::env::temp_dir().join(format!("steambro_bundle_{appid}"));
+        let _ = fs::remove_dir_all(&work);
+        let zip_path = work.join("bundle.zip");
+        fs::create_dir_all(&work).map_err(|e| format!("couldn't stage bundle: {e}"))?;
+        fs::write(&zip_path, &data).map_err(|e| format!("couldn't write zip: {e}"))?;
+        crate::sevenzip::extract_zip(&zip_path, &work)?;
+
+        let lua_files = crate::sevenzip::find_files_by_ext(&work, "lua");
+        let manifest_files = crate::sevenzip::find_files_by_ext(&work, "manifest");
+        if lua_files.is_empty() && manifest_files.is_empty() {
+            let _ = fs::remove_dir_all(&work);
+            return Err("bundle didn't contain a .lua or .manifest file".into());
+        }
+        let mut lua_text = String::new();
+        for f in &lua_files {
+            if let Ok(text) = fs::read_to_string(f) {
+                lua_text.push('\n');
+                lua_text.push_str(&text);
             }
         }
+        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root);
+        let _ = fs::remove_dir_all(&work);
+        return result;
     }
+
     let tmp_path = std::env::temp_dir().join(format!("steambro_paws_{appid}.{ext}"));
     fs::write(&tmp_path, &data).map_err(|e| format!("Failed to stage bundle: {e}"))?;
 
