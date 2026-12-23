@@ -77,12 +77,18 @@ pub struct SteamBro {
     pub view: View,
 
     pub menu_open: bool,
-    pub folders_submenu: bool,
-    pub profile_open: bool,
+    pub profile_menu_open: bool,
+    pub profile_chip_rect: Option<Rect>,
+    pub cracksteam_open: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
     pub steam_running: bool,
+    pub active_steamid: Option<String>,
+    pub local_accounts: Vec<steam_local::LocalAccount>,
+    pub local_avatar_urls: HashMap<String, String>,
+    pub profile_avatar_urls: HashMap<String, Option<String>>,
+    pub profile_avatar_pending: HashSet<String>,
 
     pub spotlight_items: Vec<SpotlightItem>,
     pub spotlight_index: usize,
@@ -128,17 +134,33 @@ pub struct SteamBro {
 impl SteamBro {
     pub fn new() -> Self {
         let state = store::State::load();
+        let steam_root = steam_local::resolve_steam_path(state.steam_path.as_deref());
+        let local_accounts = steam_local::load_local_accounts(&steam_root);
+        let local_avatar_urls = steam_local::local_avatar_urls(&steam_root, &local_accounts);
+        let active_steamid = state
+            .active_steamid
+            .clone()
+            .filter(|id| local_accounts.iter().any(|a| a.steamid64 == *id))
+            .or_else(|| local_accounts.iter().find(|a| a.most_recent).map(|a| a.steamid64.clone()))
+            .or_else(|| local_accounts.iter().find(|a| a.auto_login).map(|a| a.steamid64.clone()))
+            .or_else(|| local_accounts.first().map(|a| a.steamid64.clone()));
         let mut app = Self {
             state,
             net: None,
             view: View::Home,
             menu_open: false,
-            folders_submenu: false,
-            profile_open: false,
+            profile_menu_open: false,
+            profile_chip_rect: None,
+            cracksteam_open: false,
             api_key_open: false,
             api_key_input: String::new(),
             key_status: None,
             steam_running: false,
+            active_steamid,
+            local_accounts,
+            local_avatar_urls,
+            profile_avatar_urls: HashMap::new(),
+            profile_avatar_pending: HashSet::new(),
             spotlight_items: Vec::new(),
             spotlight_index: 0,
             spotlight_loading: false,
@@ -177,6 +199,91 @@ impl SteamBro {
 
     pub fn steam_path(&self) -> PathBuf {
         steam_local::resolve_steam_path(self.state.steam_path.as_deref())
+    }
+
+    pub fn active_account(&self) -> Option<&steam_local::LocalAccount> {
+        let id = self.active_steamid.as_deref()?;
+        self.local_accounts.iter().find(|a| a.steamid64 == id)
+    }
+
+    /// Avatar for a local Steam account: the local Steam client cache first,
+    /// then a one-time Steam Community profile fetch.
+    pub fn avatar_img_for(&mut self, steamid64: &str) -> Option<Img> {
+        if let Some(local_url) = self.local_avatar_urls.get(steamid64).cloned() {
+            return self.want_image(&local_url, None, 96);
+        }
+        if let Some(Some(url)) = self.profile_avatar_urls.get(steamid64).cloned() {
+            return self.want_image(&url, None, 96);
+        }
+        let should_spawn = !self.profile_avatar_urls.contains_key(steamid64)
+            && !self.profile_avatar_pending.contains(steamid64);
+        if should_spawn && self.net.is_some() {
+            self.profile_avatar_pending.insert(steamid64.to_string());
+            if let Some(net) = &self.net {
+                net::spawn_profile_avatar(net, steamid64.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn set_active_account(&mut self, steamid64: String, ctx: &mut Context) {
+        let Some(acc) = self
+            .local_accounts
+            .iter()
+            .find(|a| a.steamid64 == steamid64)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_steamid = Some(steamid64.clone());
+        self.state.active_steamid = Some(steamid64.clone());
+        self.state.save();
+        self.profile_menu_open = false;
+        let _ = self.avatar_img_for(&steamid64);
+        ctx.toast(
+            Some(Icon::Check),
+            format!("Active Steam profile: {}", acc.display_name()),
+        );
+    }
+
+    pub fn refresh_accounts(&mut self, ctx: &mut Context) {
+        let root = self.steam_path();
+        self.local_accounts = steam_local::load_local_accounts(&root);
+        self.local_avatar_urls = steam_local::local_avatar_urls(&root, &self.local_accounts);
+        let valid = self
+            .active_steamid
+            .as_ref()
+            .is_some_and(|id| self.local_accounts.iter().any(|a| a.steamid64 == *id));
+        if !valid {
+            self.active_steamid = self
+                .local_accounts
+                .iter()
+                .find(|a| a.most_recent)
+                .map(|a| a.steamid64.clone())
+                .or_else(|| {
+                    self.local_accounts
+                        .iter()
+                        .find(|a| a.auto_login)
+                        .map(|a| a.steamid64.clone())
+                })
+                .or_else(|| self.local_accounts.first().map(|a| a.steamid64.clone()));
+        }
+        self.state.active_steamid = self.active_steamid.clone();
+        self.state.save();
+        if let Some(id) = self.active_steamid.clone() {
+            let _ = self.avatar_img_for(&id);
+        }
+        ctx.toast(Some(Icon::Check), "Steam accounts refreshed.".to_string());
+    }
+
+    pub fn open_active_profile(&mut self, ctx: &mut Context) {
+        let Some(id) = self.active_steamid.clone() else {
+            return;
+        };
+        let url = format!("https://steamcommunity.com/profiles/{id}/");
+        if let Err(e) = crate::http::open_external(&url) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
     }
 
     pub fn has_game(&self, appid: u64) -> bool {
@@ -649,6 +756,10 @@ impl SteamBro {
             Event::SteamStatus { running } => {
                 self.steam_running = running;
             }
+            Event::ProfileAvatar { steamid64, result } => {
+                self.profile_avatar_pending.remove(&steamid64);
+                self.profile_avatar_urls.insert(steamid64, result);
+            }
         }
     }
 }
@@ -685,6 +796,9 @@ impl App for SteamBro {
         self.load_spotlight();
         self.load_next_discover_batch();
         self.refresh_steam_status();
+        if let Some(id) = self.active_steamid.clone() {
+            let _ = self.avatar_img_for(&id);
+        }
         if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
             net::spawn_key_status(net, key);
         }
@@ -715,21 +829,29 @@ impl App for SteamBro {
             if ctx.input.take_key(Key::Right) {
                 self.lightbox_step(1);
             }
-        } else if self.profile_open {
+        } else if self.cracksteam_open {
             if ctx.input.take_key(Key::Escape) {
-                self.profile_open = false;
+                self.cracksteam_open = false;
             }
         } else if self.api_key_open {
             if ctx.input.take_key(Key::Escape) {
                 self.api_key_open = false;
             }
+        } else if self.profile_menu_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.profile_menu_open = false;
+            }
         } else if self.menu_open {
             if ctx.input.take_key(Key::Escape) {
                 self.menu_open = false;
-                self.folders_submenu = false;
             }
         }
-        if ctx.input.take_key(Key::Enter) && self.lightbox.is_none() && !self.profile_open && !self.api_key_open {
+        if ctx.input.take_key(Key::Enter)
+            && self.lightbox.is_none()
+            && !self.cracksteam_open
+            && !self.api_key_open
+            && !self.profile_menu_open
+        {
             let term = self.query.trim().to_string();
             if !term.is_empty() {
                 self.submit_search(&term);
@@ -769,7 +891,8 @@ impl App for SteamBro {
         ui::topbar::topbar(self, ctx, top_rect);
 
         ui::topbar::brand_menu(self, ctx);
-        ui::topbar::profile_modal(self, ctx);
+        ui::topbar::profile_menu(self, ctx);
+        ui::topbar::cracksteam_modal(self, ctx);
         ui::topbar::api_key_modal(self, ctx);
         if self.lightbox.is_some() {
             ui::lightbox::lightbox(self, ctx);

@@ -68,6 +68,10 @@ pub enum Event {
     SteamStatus {
         running: bool,
     },
+    ProfileAvatar {
+        steamid64: String,
+        result: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -349,6 +353,13 @@ pub fn spawn_check_steam(net: &Net) {
     net.api(move |em| {
         let running = crate::steam_local::is_steam_running();
         em.emit(Event::SteamStatus { running });
+    });
+}
+
+pub fn spawn_profile_avatar(net: &Net, steamid64: String) {
+    net.api(move |em| {
+        let result = crate::steam_local::fetch_profile_avatar_url(&steamid64);
+        em.emit(Event::ProfileAvatar { steamid64: steamid64.clone(), result });
     });
 }
 
