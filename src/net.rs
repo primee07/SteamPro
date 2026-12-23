@@ -301,15 +301,23 @@ pub fn spawn_detail(net: &Net, seq: u64, appid: u64) {
     });
 }
 
-pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>) {
+pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>, steam_path: std::path::PathBuf) {
     net.api(move |em| {
         let result = crate::steam_local::add_game_via_paws(appid, &name).map(|msg| {
-            match &api_key {
+            let msg = match &api_key {
                 Some(key) => match crate::tickets::fetch_and_install(appid, key) {
                     Ok(t) => format!("{msg} {t}"),
                     Err(e) => format!("{msg} (ticket not installed: {e})"),
                 },
                 None => msg,
+            };
+            if crate::steam_local::is_steam_running() {
+                match crate::steam_local::restart_steam(&steam_path) {
+                    Ok(_) => format!("{msg} Restarted Steam to apply it."),
+                    Err(e) => format!("{msg} (couldn't restart Steam: {e})"),
+                }
+            } else {
+                msg
             }
         });
         em.emit(Event::PawsAddFinished { appid, result });

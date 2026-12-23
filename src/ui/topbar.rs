@@ -592,6 +592,13 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
         app.save_api_key(ui.ctx);
         return;
     }
+    if app.state.api_key.is_some() {
+        let rm_r = rect(card_r.min.x + 20.0, cancel_r.min.y, 110.0, 34.0);
+        if widgets::glass_button(&mut ui, "akm-remove", rm_r, "Remove Key", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, true).clicked() {
+            app.remove_api_key(ui.ctx);
+            return;
+        }
+    }
 
     if close {
         app.api_key_open = false;

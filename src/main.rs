@@ -6,6 +6,7 @@ mod http;
 mod images;
 mod net;
 mod paws_config;
+mod sevenzip;
 mod steam;
 mod steam_local;
 mod store;

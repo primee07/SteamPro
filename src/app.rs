@@ -318,7 +318,7 @@ impl SteamBro {
         self.paws_error_appid = None;
         let api_key = self.state.api_key.clone().filter(|k| !k.trim().is_empty());
         if let Some(net) = &self.net {
-            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone());
+            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone(), self.steam_path());
         }
         let msg = if api_key.is_some() {
             format!("Fetching bundle & ticket, adding ({appid})…")
@@ -343,6 +343,15 @@ impl SteamBro {
             net::spawn_key_status(net, key);
         }
         ctx.toast(Some(Icon::Check), "API key saved.".to_string());
+    }
+
+    pub fn remove_api_key(&mut self, ctx: &mut Context) {
+        self.state.api_key = None;
+        self.state.save();
+        self.api_key_input.clear();
+        self.api_key_open = false;
+        self.key_status = None;
+        ctx.toast(Some(Icon::Trash), "API key removed.".to_string());
     }
 
     pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
