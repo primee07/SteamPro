@@ -358,11 +358,6 @@ impl SteamBro {
         ctx.toast(Some(Icon::Trash), format!("Removing AppID {appid} via paws…"));
     }
 
-    pub fn copy_appid(&mut self, ctx: &mut Context, appid: u64) {
-        ctx.copy_text(appid.to_string());
-        ctx.toast(Some(Icon::Copy), format!("Copied AppID {appid}"));
-    }
-
     pub fn refresh_steam_status(&mut self) {
         if let Some(net) = &self.net {
             net::spawn_check_steam(net);

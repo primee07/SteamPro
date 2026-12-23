@@ -164,7 +164,7 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     ui.painter().text(vec2(info_x, iy), &title_l, theme::TEXT);
     iy += title_l.size.y + 7.0;
 
-    let mut meta_parts = vec![format!("App ID: {appid}")];
+    let mut meta_parts = Vec::new();
     if !d.developers.is_empty() {
         let devs = d.developers.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
         meta_parts.push(format!("Dev: {devs}"));
@@ -413,36 +413,21 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     let show_rm_btn = installed && !busy;
     let show_key_btn = !busy && !has_key && !has_ticket;
     let side_slots = (show_rm_btn as u32) + (show_key_btn as u32);
-    let side_w = if side_slots > 0 { 86.0 } else { 0.0 };
-    let copy_w = if side_slots > 0 { aw - side_w * side_slots as f32 - 8.0 * side_slots as f32 } else { aw };
-    let copy_r = rect(ax, util_y, copy_w, 30.0);
-    let copy_label = format!("Copy ID · {appid}");
-    if widgets::glass_button(
-        ui,
-        ("det-copy-id", appid),
-        copy_r,
-        &copy_label,
-        Some(Icon::Copy),
-        BtnVariant::Ghost,
-        8.0,
-        true,
-    )
-    .clicked()
-    {
-        app.copy_appid(ui.ctx, appid);
-    }
-    let mut side_x = copy_r.max.x + 8.0;
-    if show_key_btn {
-        let key_r = rect(side_x, util_y, side_w, 30.0);
-        if widgets::glass_button(ui, ("det-add-api-key", appid), key_r, "API Key", Some(Icon::Link), BtnVariant::Ghost, 8.0, true).clicked() {
-            app.open_api_key_modal();
+    let mut side_x = ax;
+    if side_slots > 0 {
+        let side_w = (aw - 8.0 * (side_slots as f32 - 1.0).max(0.0)) / side_slots as f32;
+        if show_key_btn {
+            let key_r = rect(side_x, util_y, side_w, 30.0);
+            if widgets::glass_button(ui, ("det-add-api-key", appid), key_r, "Add API Key", Some(Icon::Link), BtnVariant::Ghost, 8.0, true).clicked() {
+                app.open_api_key_modal();
+            }
+            side_x = key_r.max.x + 8.0;
         }
-        side_x = key_r.max.x + 8.0;
-    }
-    if show_rm_btn {
-        let rm_r = rect(side_x, util_y, side_w, 30.0);
-        if widgets::glass_button(ui, ("det-rm-game", appid), rm_r, "Remove", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, true).clicked() {
-            app.remove_game(ui.ctx, appid);
+        if show_rm_btn {
+            let rm_r = rect(side_x, util_y, side_w, 30.0);
+            if widgets::glass_button(ui, ("det-rm-game", appid), rm_r, "Remove", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, true).clicked() {
+                app.remove_game(ui.ctx, appid);
+            }
         }
     }
 }
