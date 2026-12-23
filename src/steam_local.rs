@@ -9,6 +9,7 @@
 //! - Removing a game invokes: `paws --no-update remove <appid> --json`
 //! - Checking if a game is added invokes: `paws --no-update remove <appid> --dry-run`
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -241,6 +242,273 @@ pub fn pick_steam_folder(initial: Option<&Path>) -> Option<PathBuf> {
     }
     let _ = initial;
     None
+}
+
+// ================================================================ Local Steam profiles
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAccount {
+    pub steamid64: String,
+    pub account_name: String,
+    pub persona_name: String,
+    pub auto_login: bool,
+    pub most_recent: bool,
+    pub timestamp: u64,
+}
+
+impl LocalAccount {
+    pub fn display_name(&self) -> &str {
+        if !self.persona_name.trim().is_empty() {
+            self.persona_name.trim()
+        } else if !self.account_name.trim().is_empty() {
+            self.account_name.trim()
+        } else {
+            self.steamid64.as_str()
+        }
+    }
+}
+
+#[derive(Debug)]
+enum VdfValue {
+    Text(String),
+    Object(Vec<(String, VdfValue)>),
+}
+
+impl VdfValue {
+    fn as_object(&self) -> Option<&[(String, VdfValue)]> {
+        match self {
+            Self::Object(children) => Some(children),
+            Self::Text(_) => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&VdfValue> {
+        self.as_object()?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Object(_) => None,
+        }
+    }
+
+    fn str(&self, key: &str) -> &str {
+        self.get(key).and_then(VdfValue::text).unwrap_or("")
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum VdfToken {
+    Text(String),
+    Open,
+    Close,
+}
+
+fn vdf_tokens(src: &str) -> Vec<VdfToken> {
+    let chars: Vec<char> = src.trim_start_matches('\u{feff}').chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' {
+            out.push(VdfToken::Open);
+            i += 1;
+            continue;
+        }
+        if c == '}' {
+            out.push(VdfToken::Close);
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' && i + 1 < chars.len() {
+                    let next = chars[i + 1];
+                    match next {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        _ => s.push(next),
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    i += 1;
+                    break;
+                }
+                s.push(ch);
+                i += 1;
+            }
+            out.push(VdfToken::Text(s));
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && !chars[i].is_whitespace()
+            && chars[i] != '{'
+            && chars[i] != '}'
+            && chars[i] != '"'
+        {
+            i += 1;
+        }
+        if i > start {
+            out.push(VdfToken::Text(chars[start..i].iter().collect()));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_vdf_object(tokens: &[VdfToken], pos: &mut usize) -> Vec<(String, VdfValue)> {
+    let mut out = Vec::new();
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            VdfToken::Close => {
+                *pos += 1;
+                break;
+            }
+            VdfToken::Open => {
+                *pos += 1;
+            }
+            VdfToken::Text(key) => {
+                let key = key.clone();
+                *pos += 1;
+                if *pos >= tokens.len() {
+                    break;
+                }
+                match &tokens[*pos] {
+                    VdfToken::Text(value) => {
+                        out.push((key, VdfValue::Text(value.clone())));
+                        *pos += 1;
+                    }
+                    VdfToken::Open => {
+                        *pos += 1;
+                        let children = parse_vdf_object(tokens, pos);
+                        out.push((key, VdfValue::Object(children)));
+                    }
+                    VdfToken::Close => {
+                        *pos += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses the local accounts listed in Steam's `config/loginusers.vdf`.
+pub fn parse_login_users(text: &str) -> Vec<LocalAccount> {
+    let tokens = vdf_tokens(text);
+    let mut pos = 0;
+    let root = VdfValue::Object(parse_vdf_object(&tokens, &mut pos));
+    let Some(users) = root.get("users").and_then(VdfValue::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (steamid64, node) in users {
+        if steamid64.is_empty() || !steamid64.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let account_name = node.str("AccountName").trim().to_string();
+        let persona_name = node.str("PersonaName").trim().to_string();
+        if account_name.is_empty() && persona_name.is_empty() {
+            continue;
+        }
+        let truthy = |v: &str| matches!(v.trim(), "1" | "true" | "True");
+        let auto_login = truthy(node.str("AutoLogin")) || truthy(node.str("AllowAutoLogin"));
+        let most_recent = truthy(node.str("MostRecent"));
+        let timestamp = node.str("Timestamp").trim().parse::<u64>().unwrap_or(0);
+        out.push(LocalAccount {
+            steamid64: steamid64.clone(),
+            account_name,
+            persona_name,
+            auto_login,
+            most_recent,
+            timestamp,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.most_recent
+            .cmp(&a.most_recent)
+            .then_with(|| b.auto_login.cmp(&a.auto_login))
+            .then_with(|| b.timestamp.cmp(&a.timestamp))
+            .then_with(|| a.steamid64.cmp(&b.steamid64))
+    });
+    out
+}
+
+pub fn load_local_accounts(steam_path: &Path) -> Vec<LocalAccount> {
+    let path = steam_path.join("config").join("loginusers.vdf");
+    fs::read_to_string(path).map(|t| parse_login_users(&t)).unwrap_or_default()
+}
+
+/// Local Steam client avatar cache (`config/avatarcache/<steamid>.<ext>`), mapped
+/// to `local:` URLs the image workers can read without hitting the network.
+pub fn local_avatar_urls(steam_path: &Path, accounts: &[LocalAccount]) -> HashMap<String, String> {
+    let dir = steam_path.join("config").join("avatarcache");
+    let mut out = HashMap::new();
+    for acc in accounts {
+        for ext in ["png", "jpg", "jpeg"] {
+            let p = dir.join(format!("{}.{ext}", acc.steamid64));
+            if p.is_file() {
+                out.insert(acc.steamid64.clone(), format!("local:{}", p.display()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let mut body = rest[..end].trim();
+    if let Some(inner) = body.strip_prefix("<![CDATA[") {
+        body = inner.strip_suffix("]]>").unwrap_or(inner).trim();
+    }
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+/// Public fallback avatar lookup via Steam Community's profile XML.
+pub fn fetch_profile_avatar_url(steamid64: &str) -> Option<String> {
+    if steamid64.is_empty() || !steamid64.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let url = format!("https://steamcommunity.com/profiles/{steamid64}/?xml=1");
+    let bytes = crate::http::get(&url, 12, 2 * 1024 * 1024).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let avatar = xml_tag_text(&text, "avatarFull")?;
+    if avatar.starts_with("https://") || avatar.starts_with("http://") {
+        Some(avatar)
+    } else {
+        None
+    }
 }
 
 // ================================================================ Window minimize (Win32)

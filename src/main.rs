@@ -172,6 +172,7 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
     host.step(&mut app, 1.0 / 60.0, &[]);
 
     wait_home(&mut host, &mut app, 30.0);
+    wait_avatar(&mut host, &mut app, 6.0);
     wait_images(&mut host, &mut app, 30.0);
     settle(&mut host, &mut app, 60);
     write_png(&host, &dir.join("01-home.png"))?;
@@ -203,13 +204,23 @@ fn run_shots(dir: PathBuf) -> Result<(), String> {
 
     app.return_home();
     app.menu_open = true;
-    app.folders_submenu = true;
     settle(&mut host, &mut app, 45);
     write_png(&host, &dir.join("05-menu.png"))?;
     println!("wrote 05-menu.png");
 
     app.menu_open = false;
-    app.folders_submenu = false;
+    app.profile_menu_open = true;
+    settle(&mut host, &mut app, 45);
+    write_png(&host, &dir.join("07-profile-menu.png"))?;
+    println!("wrote 07-profile-menu.png");
+
+    app.profile_menu_open = false;
+    app.cracksteam_open = true;
+    settle(&mut host, &mut app, 45);
+    write_png(&host, &dir.join("08-cracksteam.png"))?;
+    println!("wrote 08-cracksteam.png");
+    app.cracksteam_open = false;
+
     app.open_detail(1245620, "ELDEN RING");
     wait_detail(&mut host, &mut app, 1245620, 20.0);
     app.open_lightbox(1245620, 0);
@@ -276,6 +287,30 @@ fn wait_detail(host: &mut Headless, app: &mut SteamBro, appid: u64, max_secs: f3
         }
         std::thread::sleep(Duration::from_millis(12));
     }
+}
+
+fn wait_avatar(host: &mut Headless, app: &mut SteamBro, max_secs: f32) {
+    let start = Instant::now();
+    loop {
+        step(host, app);
+        let pending_img = app.images.values().any(|s| matches!(s, ImageSlot::Loading));
+        let resolved = match app.active_steamid.as_ref() {
+            Some(id) => {
+                app.local_avatar_urls.contains_key(id)
+                    || matches!(app.profile_avatar_urls.get(id), Some(Some(_)))
+            }
+            None => true,
+        };
+        if (resolved && !pending_img) || start.elapsed().as_secs_f32() > max_secs {
+            eprintln!(
+                "wait_avatar done: resolved={resolved}, pending_img={pending_img}, elapsed={:.2}s",
+                start.elapsed().as_secs_f32()
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    settle(host, app, 15);
 }
 
 fn wait_images(host: &mut Headless, app: &mut SteamBro, max_secs: f32) {
