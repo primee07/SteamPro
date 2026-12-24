@@ -84,6 +84,13 @@ pub enum Event {
     CrackSteamUninstallFinished {
         result: Result<String, String>,
     },
+    UpdateChecked {
+        result: Result<Option<crate::selfupdate::AvailableUpdate>, String>,
+        manual: bool,
+    },
+    UpdateApplyFailed {
+        error: String,
+    },
 }
 
 pub const CRACKSTEAM_TOTAL_STEPS: u8 = crate::crackproxy::INSTALL_TOTAL_STEPS;
@@ -392,6 +399,22 @@ pub fn spawn_cracksteam_uninstall(net: &Net, steam_root: std::path::PathBuf) {
     net.api(move |em| {
         let result = crate::crackproxy::uninstall(&steam_root);
         em.emit(Event::CrackSteamUninstallFinished { result });
+    });
+}
+
+pub fn spawn_update_check(net: &Net, manual: bool) {
+    net.api(move |em| {
+        let result = crate::selfupdate::check_for_update();
+        em.emit(Event::UpdateChecked { result, manual });
+    });
+}
+
+pub fn spawn_apply_update(net: &Net, update: crate::selfupdate::AvailableUpdate) {
+    net.api(move |em| {
+        // only returns on failure - success replaces this process entirely.
+        if let Err(error) = crate::selfupdate::download_and_apply(&update) {
+            em.emit(Event::UpdateApplyFailed { error });
+        }
     });
 }
 

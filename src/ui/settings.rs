@@ -73,6 +73,15 @@ pub fn settings_modal(app: &mut SteamBro, ctx: &mut Context) {
                 ui.spacing = 0.0;
                 let w = ui.available_width();
 
+                section_label(ui, "SteamBro");
+                let row = ui.allocate(vec2(w, ROW_H + 6.0));
+                let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);
+                row_label(ui, r, &format!("v{} — checks the AroseEditor/hammer release for updates.", crate::app::APP_VERSION));
+                let btn_r = rect(r.max.x - 150.0, r.center().y - 15.0, 150.0, 30.0);
+                if widgets::glass_button(ui, "set-check-update", btn_r, "Check for Updates", Some(Icon::Download), BtnVariant::Ghost, 8.0, !app.update_checking).clicked() {
+                    app.check_for_updates(ui.ctx);
+                }
+
                 section_label(ui, "Crack Steam");
                 let row = ui.allocate(vec2(w, ROW_H + 6.0));
                 let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);

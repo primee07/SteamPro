@@ -85,6 +85,7 @@ pub struct SteamBro {
     pub cracksteam_label: String,
     pub cracksteam_result: Option<Result<String, String>>,
     pub cracksteam_uninstalling: bool,
+    pub update_checking: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
@@ -164,6 +165,7 @@ impl SteamBro {
             cracksteam_label: String::new(),
             cracksteam_result: None,
             cracksteam_uninstalling: false,
+            update_checking: false,
             api_key_open: false,
             api_key_input: String::new(),
             key_status: None,
@@ -565,6 +567,17 @@ impl SteamBro {
         ctx.toast(Some(Icon::Trash), "Uninstalling Crack Steam…".to_string());
     }
 
+    pub fn check_for_updates(&mut self, ctx: &mut Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if let Some(net) = &self.net {
+            net::spawn_update_check(net, true);
+        }
+        ctx.toast(Some(Icon::Download), "Checking for updates…".to_string());
+    }
+
     pub fn toggle_steam(&mut self, ctx: &mut Context) {
         let path = self.steam_path();
         let running = self.steam_running;
@@ -886,6 +899,30 @@ impl SteamBro {
                 }
                 self.refresh_steam_status();
             }
+            Event::UpdateChecked { result, manual } => {
+                self.update_checking = false;
+                match result {
+                    Ok(Some(update)) => {
+                        ctx.toast(Some(Icon::Download), format!("Updating to v{}…", update.version));
+                        if let Some(net) = &self.net {
+                            net::spawn_apply_update(net, update);
+                        }
+                    }
+                    Ok(None) => {
+                        if manual {
+                            ctx.toast(Some(Icon::Check), "You're on the latest version.".to_string());
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            ctx.toast(Some(Icon::Warning), format!("Couldn't check for updates: {e}"));
+                        }
+                    }
+                }
+            }
+            Event::UpdateApplyFailed { error } => {
+                ctx.toast(Some(Icon::Warning), format!("Update failed: {error}"));
+            }
         }
     }
 }
@@ -930,6 +967,9 @@ impl App for SteamBro {
         }
         if !crate::crackproxy::is_installed(&self.steam_path()) {
             self.start_cracksteam_install();
+        }
+        if let Some(net) = &self.net {
+            net::spawn_update_check(net, false);
         }
     }
 

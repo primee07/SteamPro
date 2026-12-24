@@ -8,6 +8,7 @@ mod http;
 mod images;
 mod net;
 mod paws_config;
+mod selfupdate;
 mod sevenzip;
 mod sha256;
 mod sls_build;
