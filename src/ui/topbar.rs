@@ -750,7 +750,7 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     let body_text = if app.cracksteam_busy || done {
         app.cracksteam_label.clone()
     } else {
-        "Stops Steam, removes every old loader file (OpenSteamTool.dll, xinput1_4.dll, version.dll.disabled, dwmapi.dll, version.lib, dwmapi.lib), downloads the current CrackSteam build and starts Steam back up.".to_string()
+        "Downloads and SHA256-verifies the Crack Steam installer, then runs it: closes Steam, installs the loader, and starts Steam back up.".to_string()
     };
     let msg_l = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap(card_r.width() - 80.0));
 

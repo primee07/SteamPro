@@ -81,9 +81,12 @@ pub enum Event {
     CrackSteamFinished {
         result: Result<String, String>,
     },
+    CrackSteamUninstallFinished {
+        result: Result<String, String>,
+    },
 }
 
-pub const CRACKSTEAM_TOTAL_STEPS: u8 = 5;
+pub const CRACKSTEAM_TOTAL_STEPS: u8 = crate::crackproxy::INSTALL_TOTAL_STEPS;
 
 #[derive(Clone)]
 pub struct Emitter {
@@ -378,10 +381,17 @@ pub fn spawn_check_steam(net: &Net) {
 
 pub fn spawn_cracksteam_install(net: &Net, steam_root: std::path::PathBuf) {
     net.api(move |em| {
-        let result = crate::steam_local::install_cracksteam(&steam_root, |step, label| {
+        let result = crate::crackproxy::install(&steam_root, |step, label| {
             em.emit(Event::CrackSteamProgress { step, label: label.to_string() });
         });
         em.emit(Event::CrackSteamFinished { result });
+    });
+}
+
+pub fn spawn_cracksteam_uninstall(net: &Net, steam_root: std::path::PathBuf) {
+    net.api(move |em| {
+        let result = crate::crackproxy::uninstall(&steam_root);
+        em.emit(Event::CrackSteamUninstallFinished { result });
     });
 }
 

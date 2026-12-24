@@ -84,6 +84,7 @@ pub struct SteamBro {
     pub cracksteam_step: u8,
     pub cracksteam_label: String,
     pub cracksteam_result: Option<Result<String, String>>,
+    pub cracksteam_uninstalling: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
@@ -162,6 +163,7 @@ impl SteamBro {
             cracksteam_step: 0,
             cracksteam_label: String::new(),
             cracksteam_result: None,
+            cracksteam_uninstalling: false,
             api_key_open: false,
             api_key_input: String::new(),
             key_status: None,
@@ -542,6 +544,7 @@ impl SteamBro {
         if self.cracksteam_busy {
             return;
         }
+        self.cracksteam_open = true;
         self.cracksteam_busy = true;
         self.cracksteam_step = 0;
         self.cracksteam_label = "Starting…".to_string();
@@ -549,6 +552,17 @@ impl SteamBro {
         if let Some(net) = &self.net {
             net::spawn_cracksteam_install(net, self.steam_path());
         }
+    }
+
+    pub fn uninstall_cracksteam(&mut self, ctx: &mut Context) {
+        if self.cracksteam_busy || self.cracksteam_uninstalling {
+            return;
+        }
+        self.cracksteam_uninstalling = true;
+        if let Some(net) = &self.net {
+            net::spawn_cracksteam_uninstall(net, self.steam_path());
+        }
+        ctx.toast(Some(Icon::Trash), "Uninstalling Crack Steam…".to_string());
     }
 
     pub fn toggle_steam(&mut self, ctx: &mut Context) {
@@ -864,6 +878,14 @@ impl SteamBro {
                 self.cracksteam_result = Some(result);
                 self.refresh_steam_status();
             }
+            Event::CrackSteamUninstallFinished { result } => {
+                self.cracksteam_uninstalling = false;
+                match result {
+                    Ok(msg) => ctx.toast(Some(Icon::Check), msg),
+                    Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
+                self.refresh_steam_status();
+            }
         }
     }
 }
@@ -905,6 +927,9 @@ impl App for SteamBro {
         }
         if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
             net::spawn_key_status(net, key);
+        }
+        if !crate::crackproxy::is_installed(&self.steam_path()) {
+            self.start_cracksteam_install();
         }
     }
 

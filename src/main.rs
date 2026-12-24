@@ -3,11 +3,13 @@
 
 mod app;
 mod applog;
+mod crackproxy;
 mod http;
 mod images;
 mod net;
 mod paws_config;
 mod sevenzip;
+mod sha256;
 mod sls_build;
 mod steam;
 mod steam_local;

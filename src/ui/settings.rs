@@ -73,6 +73,25 @@ pub fn settings_modal(app: &mut SteamBro, ctx: &mut Context) {
                 ui.spacing = 0.0;
                 let w = ui.available_width();
 
+                section_label(ui, "Crack Steam");
+                let row = ui.allocate(vec2(w, ROW_H + 6.0));
+                let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);
+                let installed = crate::crackproxy::is_installed(&app.steam_path());
+                let status_txt = if app.cracksteam_uninstalling {
+                    "Uninstalling…"
+                } else if installed {
+                    "Installed — removing it restores the stock Steam client."
+                } else {
+                    "Not installed."
+                };
+                row_label(ui, r, status_txt);
+                let btn_r = rect(r.max.x - 120.0, r.center().y - 15.0, 120.0, 30.0);
+                if installed
+                    && widgets::glass_button(ui, "set-uninstall-cs", btn_r, "Uninstall", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, !app.cracksteam_uninstalling).clicked()
+                {
+                    app.uninstall_cracksteam(ui.ctx);
+                }
+
                 section_label(ui, "API Key");
                 let row_w = w;
                 let row = ui.allocate(vec2(row_w, ROW_H + 6.0));
