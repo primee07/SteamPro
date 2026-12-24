@@ -218,16 +218,19 @@ fn parse_manifest_filename(name: &str) -> Option<(u64, u64)> {
     Some((depot, manifest))
 }
 
-/// `%AppData%\SLSCrackSteam\config.yaml` first, `%AppData%\SLSsteam\config.yaml` as the legacy
-/// fallback - same order paws' own `crack_steam_config()` resolves, so both tools agree on which
-/// file is live.
+/// `%AppData%\SLSsteam\config.yaml` - confirmed straight from this build's own source
+/// (`config.cpp::getConfigDir`, Windows branch): it only ever checks `%APPDATA%\SLSsteam` (and
+/// `%USERPROFILE%\.config\SLSsteam` as its own fallback). `SLSCrackSteam` was a wrong assumption
+/// carried over from a different fork's naming and never matched what this hook actually reads -
+/// every add this tool made while that was the primary path landed in a file the hook never
+/// looked at, which is why a provably-correct config.yaml still never showed up in Steam.
 pub fn find_config_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
-    let primary = PathBuf::from(&appdata).join("SLSCrackSteam").join("config.yaml");
+    let primary = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
     if primary.is_file() {
         return Some(primary);
     }
-    let legacy = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
+    let legacy = PathBuf::from(&appdata).join("SLSCrackSteam").join("config.yaml");
     if legacy.is_file() {
         return Some(legacy);
     }
