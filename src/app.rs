@@ -80,6 +80,10 @@ pub struct SteamBro {
     pub profile_menu_open: bool,
     pub profile_chip_rect: Option<Rect>,
     pub cracksteam_open: bool,
+    pub cracksteam_busy: bool,
+    pub cracksteam_step: u8,
+    pub cracksteam_label: String,
+    pub cracksteam_result: Option<Result<String, String>>,
     pub api_key_open: bool,
     pub api_key_input: String,
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
@@ -154,6 +158,10 @@ impl SteamBro {
             profile_menu_open: false,
             profile_chip_rect: None,
             cracksteam_open: false,
+            cracksteam_busy: false,
+            cracksteam_step: 0,
+            cracksteam_label: String::new(),
+            cracksteam_result: None,
             api_key_open: false,
             api_key_input: String::new(),
             key_status: None,
@@ -524,6 +532,19 @@ impl SteamBro {
         }
     }
 
+    pub fn start_cracksteam_install(&mut self) {
+        if self.cracksteam_busy {
+            return;
+        }
+        self.cracksteam_busy = true;
+        self.cracksteam_step = 0;
+        self.cracksteam_label = "Starting…".to_string();
+        self.cracksteam_result = None;
+        if let Some(net) = &self.net {
+            net::spawn_cracksteam_install(net, self.steam_path());
+        }
+    }
+
     pub fn toggle_steam(&mut self, ctx: &mut Context) {
         let path = self.steam_path();
         let running = self.steam_running;
@@ -803,6 +824,20 @@ impl SteamBro {
             Event::ProfileAvatar { steamid64, result } => {
                 self.profile_avatar_pending.remove(&steamid64);
                 self.profile_avatar_urls.insert(steamid64, result);
+            }
+            Event::CrackSteamProgress { step, label } => {
+                self.cracksteam_step = step;
+                self.cracksteam_label = label;
+            }
+            Event::CrackSteamFinished { result } => {
+                self.cracksteam_busy = false;
+                self.cracksteam_step = net::CRACKSTEAM_TOTAL_STEPS;
+                match &result {
+                    Ok(msg) => self.cracksteam_label = msg.clone(),
+                    Err(e) => self.cracksteam_label = e.clone(),
+                }
+                self.cracksteam_result = Some(result);
+                self.refresh_steam_status();
             }
         }
     }

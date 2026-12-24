@@ -8,6 +8,7 @@ pub struct LuaBundle {
     pub manifest_ids: BTreeMap<u64, u64>,
     pub app_tokens: BTreeMap<u64, u64>,
     pub dlc_names: BTreeMap<u64, String>,
+    pub names: BTreeMap<u64, String>,
 }
 
 fn matching_paren(text: &[u8], open_i: usize) -> Option<usize> {
@@ -79,6 +80,23 @@ fn is_hex_key(s: &str) -> bool {
     s.len() >= 32 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Same window paws' `lua.py::parse_call` scans: up to 300 chars right after a call's closing
+/// paren, first `-- ...` up to the line end - almost always the game/DLC's real display name.
+fn extract_comment(text: &str, after: usize) -> String {
+    if after >= text.len() || !text.is_char_boundary(after) {
+        return String::new();
+    }
+    let mut end = (after + 300).min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    let window = &text[after..end];
+    let Some(dash) = window.find("--") else { return String::new() };
+    let rest = &window[dash + 2..];
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    rest[..line_end].trim().to_string()
+}
+
 /// Parses a GreenLuma/SLSsteam-style lua unlocker file: `addappid(id[,flag][,"key"])`,
 /// `setmanifestid(depot, manifestid)`, `addtoken(appid, token)`, `setdepotkey(depot, "key")`,
 /// `adddlc(parent, dlc, "name")` - same command set and argument shape paws' own lua.py parses.
@@ -89,6 +107,7 @@ pub fn parse_lua(text: &str) -> LuaBundle {
         manifest_ids: BTreeMap::new(),
         app_tokens: BTreeMap::new(),
         dlc_names: BTreeMap::new(),
+        names: BTreeMap::new(),
     };
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -111,6 +130,7 @@ pub fn parse_lua(text: &str) -> LuaBundle {
                     let command = text[start..j].to_ascii_lowercase();
                     let args_str = &text[k + 1..close];
                     let args = split_args(args_str);
+                    let comment = extract_comment(text, close + 1);
                     match command.as_str() {
                         "setdepotkey" => {
                             if args.len() >= 2 && is_hex_key(&args[args.len() - 1]) {
@@ -122,6 +142,9 @@ pub fn parse_lua(text: &str) -> LuaBundle {
                         "addappid" | "addapptoken" => {
                             if let Ok(app_id) = args.first().map(|s| s.as_str()).unwrap_or("").parse::<u64>() {
                                 bundle.app_ids.push(app_id);
+                                if !comment.is_empty() {
+                                    bundle.names.entry(app_id).or_insert(comment);
+                                }
                                 if args.len() >= 2 && is_hex_key(&args[args.len() - 1]) {
                                     bundle.decryption_keys.insert(app_id, args[args.len() - 1].to_lowercase());
                                 }
@@ -146,7 +169,7 @@ pub fn parse_lua(text: &str) -> LuaBundle {
                             if ids.len() >= 2 {
                                 let name = args.iter().find(|a| !a.chars().all(|c| c.is_ascii_digit()));
                                 if let Ok(dlc) = ids[ids.len() - 1].parse::<u64>() {
-                                    bundle.dlc_names.entry(dlc).or_insert_with(|| name.cloned().unwrap_or_default());
+                                    bundle.dlc_names.entry(dlc).or_insert_with(|| name.cloned().unwrap_or(comment));
                                 }
                             }
                         }
@@ -162,6 +185,37 @@ pub fn parse_lua(text: &str) -> LuaBundle {
     bundle.app_ids.sort_unstable();
     bundle.app_ids.dedup();
     bundle
+}
+
+/// Same filename rule as paws' `manifest/bundle.py::add_manifest_file`
+/// (`(?:manifest_)?(\d+)_(\d+)\.manifest$`, matched anywhere, not just a full-string match): the
+/// trailing `<depot>_<manifest>.manifest` is what names a standalone manifest file, whatever a
+/// mirror chose to prefix it with - trusting the archive's own filename instead breaks the lookup
+/// SLSsteam's depotcache scan does by exact `<depot>_<manifest>.manifest` name.
+fn parse_manifest_filename(name: &str) -> Option<(u64, u64)> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".manifest")?;
+    let bytes = stem.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    let manifest_start = i;
+    if manifest_start == bytes.len() || manifest_start == 0 || bytes[manifest_start - 1] != b'_' {
+        return None;
+    }
+    let underscore = manifest_start - 1;
+    let mut k = underscore;
+    while k > 0 && bytes[k - 1].is_ascii_digit() {
+        k -= 1;
+    }
+    let depot_start = k;
+    if depot_start == underscore {
+        return None;
+    }
+    let depot: u64 = stem[depot_start..underscore].parse().ok()?;
+    let manifest: u64 = stem[manifest_start..].parse().ok()?;
+    Some((depot, manifest))
 }
 
 /// `%AppData%\SLSCrackSteam\config.yaml` first, `%AppData%\SLSsteam\config.yaml` as the legacy
@@ -445,25 +499,48 @@ pub fn set_scalar(key: &str, value: &str) -> Result<bool, String> {
 
 /// Writes a parsed lua bundle straight into config.yaml, replicating paws' own surgical line
 /// editor (append-after-header, duplicate-by-id skip, same section item formats as
-/// `paws/data/sls_sections.json`). SLS Steam's own `KeyCache::sync()` reconciles DecryptionKeys
-/// into Steam's config.vdf on the next load/launch, so this never has to touch config.vdf itself.
+/// `paws/data/sls_sections.json`), plus the two things a bare config.yaml write alone never
+/// covers (both confirmed present in paws' own `games/apply.py`/`steam/vdf.py`, and both load-
+/// bearing: a build with neither still "adds" the game on screen without it ever actually
+/// unlocking): the single ownership-override row routed to whichever section this specific
+/// SLSsteam build actually reads (`AdditionalPackageApps` on a private build, `AdditionalApps` as
+/// the public fallback - see `sls_build`), and every depot decryption key injected straight into
+/// Steam's own `config.vdf` (see `vdf::inject_depot_keys`), which is what Steam's real depot
+/// downloader reads regardless of whether SLSsteam's own `KeyCache::sync()` ever reconciles
+/// config.yaml's copy into it.
 pub fn add_game_native(appid: u64, name: &str, lua_text: &str) -> Result<String, String> {
-    add_bundle_native(appid, name, lua_text, &[], None)
+    let mut log = crate::applog::AddLog::new(appid);
+    let result = add_bundle_native(appid, name, lua_text, &[], None, &mut log);
+    log.flush();
+    result
 }
 
 /// Same as `add_game_native`, but also copies every `.manifest` file in `manifest_files` into
-/// Steam's depotcache - the part paws' own install does that a bare lua-text write can't, since a
-/// `.manifest` is binary and has nothing to do with config.yaml.
+/// Steam's depotcache (renamed to the canonical `<depot>_<manifest>.manifest` the file's own name
+/// resolves to, not whatever name the source archive gave it) and injects every parsed depot key
+/// into `config.vdf`. `log` collects a step-by-step trace of what actually happened, written to
+/// `%LOCALAPPDATA%\SteamBro\logs\add-game.log` by the caller.
 pub fn add_bundle_native(
     appid: u64,
     name: &str,
     lua_text: &str,
     manifest_files: &[PathBuf],
     steam_root: Option<&Path>,
+    log: &mut crate::applog::AddLog,
 ) -> Result<String, String> {
     let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
+    log.step(format!("config.yaml resolved at {}", path.display()));
     let bundle = parse_lua(lua_text);
+    log.step(format!(
+        "lua parsed: {} app id(s), {} decryption key(s), {} manifest id(s), {} token(s), {} dlc(s)",
+        bundle.app_ids.len(),
+        bundle.decryption_keys.len(),
+        bundle.manifest_ids.len(),
+        bundle.app_tokens.len(),
+        bundle.dlc_names.len()
+    ));
     if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
+        log.step("no addappid()/setdepotkey() calls found - aborting");
         return Err("no addappid()/setdepotkey() calls found in this bundle".to_string());
     }
     let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
@@ -479,36 +556,48 @@ pub fn add_bundle_native(
     } else {
         bundle.app_ids.iter().copied().filter(|a| !depot_ids.contains(a) || *a == appid).collect()
     };
+    let entry_name = |id: u64| bundle.names.get(&id).cloned().unwrap_or_else(|| name.to_string());
 
+    let build_keys = steam_root.map(crate::sls_build::build_keys).unwrap_or_default();
+    let ownership_section = if build_keys.contains(&"AdditionalPackageApps") { "AdditionalPackageApps" } else { "AdditionalApps" };
+    log.step(format!(
+        "SLSsteam build: {} (private keys detected: {})",
+        if build_keys.is_empty() { "public / not found" } else { "private" },
+        if build_keys.is_empty() { "none".to_string() } else { build_keys.join(", ") }
+    ));
+    log.step(format!("ownership row for appid {appid} routed to {ownership_section}"));
+
+    // only the one resolved game appid gets the ownership-override row - every other id the
+    // bundle names (variant/branch appids, DLC-like sub-apps) only ever goes in AppIds, exactly
+    // like paws' plan.py: dumping all of them into AdditionalApps/AdditionalPackageApps forces an
+    // owner-id override on ids that were never meant to carry one
     let mut added = 0usize;
-    for a in &real_apps {
-        if ensure_list_entry(&mut lines, "AdditionalApps", *a, name) {
-            added += 1;
-        }
+    if ensure_list_entry(&mut lines, ownership_section, appid, &entry_name(appid)) {
+        added += 1;
     }
     ensure_scalar_yes(&mut lines, "UseWhitelist");
     for a in &real_apps {
-        if ensure_list_entry(&mut lines, "AppIds", *a, name) {
+        if ensure_list_entry(&mut lines, "AppIds", *a, &entry_name(*a)) {
             added += 1;
         }
     }
     for depot in bundle.decryption_keys.keys() {
-        if *depot != appid && ensure_list_entry(&mut lines, "AdditionalDepots", *depot, name) {
+        if *depot != appid && ensure_list_entry(&mut lines, "AdditionalDepots", *depot, &entry_name(*depot)) {
             added += 1;
         }
     }
     for (depot, key) in &bundle.decryption_keys {
-        if ensure_map_entry(&mut lines, "DecryptionKeys", *depot, &format!("\"{key}\" # {name}")) {
+        if ensure_map_entry(&mut lines, "DecryptionKeys", *depot, &format!("\"{key}\" # {}", entry_name(*depot))) {
             added += 1;
         }
     }
     for (depot, manifest) in &bundle.manifest_ids {
-        if ensure_map_entry(&mut lines, "ManifestIds", *depot, &format!("{manifest} # {name}")) {
+        if ensure_map_entry(&mut lines, "ManifestIds", *depot, &format!("{manifest} # {}", entry_name(*depot))) {
             added += 1;
         }
     }
     for (app, token) in &bundle.app_tokens {
-        if ensure_map_entry(&mut lines, "AppTokens", *app, &format!("{token} # {name}")) {
+        if ensure_map_entry(&mut lines, "AppTokens", *app, &format!("{token} # {}", entry_name(*app))) {
             added += 1;
         }
     }
@@ -517,29 +606,54 @@ pub fn add_bundle_native(
             added += 1;
         }
     }
+    log.step(format!("config.yaml: {added} new entr{} staged", if added == 1 { "y" } else { "ies" }));
 
     let mut copied = 0usize;
     if let Some(root) = steam_root {
-        for src in manifest_files {
-            let Some(filename) = src.file_name() else { continue };
+        let canonical: Vec<(u64, u64, &PathBuf)> = manifest_files
+            .iter()
+            .filter_map(|src| src.file_name().and_then(|n| n.to_str()).and_then(parse_manifest_filename).map(|(d, m)| (d, m, src)))
+            .collect();
+        if !manifest_files.is_empty() {
+            log.step(format!("{} of {} manifest file(s) matched <depot>_<manifest>.manifest", canonical.len(), manifest_files.len()));
+        }
+        for (depot, manifest, src) in &canonical {
+            let canonical_name = format!("{depot}_{manifest}.manifest");
             let mut ok_once = false;
             for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
-                if fs::create_dir_all(&dir).is_ok() && fs::copy(src, dir.join(filename)).is_ok() {
+                if fs::create_dir_all(&dir).is_ok() && fs::copy(src, dir.join(&canonical_name)).is_ok() {
                     ok_once = true;
                 }
             }
             if ok_once {
                 copied += 1;
+                log.step(format!("manifest copied -> {canonical_name}"));
+            } else {
+                log.step(format!("manifest copy FAILED: {canonical_name}"));
             }
         }
+
+        let vdf_depots: Vec<(String, String)> = bundle.decryption_keys.iter().map(|(d, k)| (d.to_string(), k.clone())).collect();
+        if !vdf_depots.is_empty() {
+            match crate::vdf::inject_depot_keys(root, &vdf_depots) {
+                Ok((injected, verified)) => {
+                    log.step(format!("config.vdf: {injected} key(s) injected, {verified} verified on disk (of {})", vdf_depots.len()))
+                }
+                Err(e) => log.step(format!("config.vdf injection FAILED: {e}")),
+            }
+        }
+    } else {
+        log.step("no steam install path given - skipped manifest copy and config.vdf injection");
     }
 
     if added == 0 && copied == 0 {
+        log.step("nothing new - already added");
         return Ok("Already added.".to_string());
     }
     if added > 0 {
         write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
     }
+    log.step(format!("done: {added} config entries, {copied} manifest file(s)"));
     Ok(format!("Added ({added} config entries, {copied} manifest file(s))."))
 }
 
@@ -609,4 +723,45 @@ pub fn has_game_native(appid: u64) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_filename_parses_depot_and_manifest_id() {
+        assert_eq!(parse_manifest_filename("1234_5678.manifest"), Some((1234, 5678)));
+        assert_eq!(parse_manifest_filename("manifest_12_34.manifest"), Some((12, 34)));
+        assert_eq!(parse_manifest_filename("some_game_99_100.manifest"), Some((99, 100)));
+        assert_eq!(parse_manifest_filename("MANIFEST_12_34.MANIFEST"), Some((12, 34)));
+        assert_eq!(parse_manifest_filename("notamanifest.txt"), None);
+        assert_eq!(parse_manifest_filename("nodigits.manifest"), None);
+        assert_eq!(parse_manifest_filename("620.manifest"), None);
+    }
+
+    #[test]
+    fn comment_extraction_matches_lua_py_window() {
+        let text = "addappid(620) -- Half-Life\naddappid(621)\n";
+        let close = text.find(')').unwrap();
+        assert_eq!(extract_comment(text, close + 1), "Half-Life");
+        let close2 = text[close + 1..].find(')').unwrap() + close + 1;
+        assert_eq!(extract_comment(text, close2 + 1), "");
+    }
+
+    #[test]
+    fn lua_parse_captures_per_entry_names() {
+        let bundle = parse_lua("addappid(620, 0, \"abc123\") -- Half-Life\nsetdepotkey(621, \"0123456789abcdef0123456789abcdef\") -- Half-Life depot\n");
+        assert_eq!(bundle.names.get(&620).map(String::as_str), Some("Half-Life"));
+        assert!(bundle.decryption_keys.contains_key(&621));
+    }
+
+    #[test]
+    fn ownership_write_only_touches_single_appid() {
+        let mut lines: Vec<String> = Vec::new();
+        assert!(ensure_list_entry(&mut lines, "AdditionalApps", 620, "Half-Life"));
+        assert!(!ensure_list_entry(&mut lines, "AdditionalApps", 620, "Half-Life"));
+        assert!(ensure_list_entry(&mut lines, "AppIds", 621, "Half-Life depot app"));
+        assert_eq!(lines.iter().filter(|l| l.contains("620")).count(), 1);
+    }
 }

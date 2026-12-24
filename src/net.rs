@@ -72,7 +72,16 @@ pub enum Event {
         steamid64: String,
         result: Option<String>,
     },
+    CrackSteamProgress {
+        step: u8,
+        label: String,
+    },
+    CrackSteamFinished {
+        result: Result<String, String>,
+    },
 }
+
+pub const CRACKSTEAM_TOTAL_STEPS: u8 = 5;
 
 #[derive(Clone)]
 pub struct Emitter {
@@ -353,6 +362,15 @@ pub fn spawn_check_steam(net: &Net) {
     net.api(move |em| {
         let running = crate::steam_local::is_steam_running();
         em.emit(Event::SteamStatus { running });
+    });
+}
+
+pub fn spawn_cracksteam_install(net: &Net, steam_root: std::path::PathBuf) {
+    net.api(move |em| {
+        let result = crate::steam_local::install_cracksteam(&steam_root, |step, label| {
+            em.emit(Event::CrackSteamProgress { step, label: label.to_string() });
+        });
+        em.emit(Event::CrackSteamFinished { result });
     });
 }
 

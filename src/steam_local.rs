@@ -195,6 +195,99 @@ pub fn restart_steam(steam_path: &Path) -> Result<String, String> {
     launch_steam(steam_path)
 }
 
+const CRACKSTEAM_DLL_URL: &str = "https://github.com/AroseEditor/hammer/releases/download/v1.0.7/dwmapi.dll";
+
+// every filename a prior loader generation (OpenSteamTool, the version.dll-proxy build, and this
+// one's own previous dwmapi.dll) could have left sitting in the Steam folder - all deleted before
+// the fresh payload goes in, so two loaders never side-load into the same steam.exe at once.
+const OLD_LOADER_FILES: [&str; 6] = ["OpenSteamTool.dll", "xinput1_4.dll", "version.dll.disabled", "dwmapi.dll", "version.lib", "dwmapi.lib"];
+
+/// Stops Steam, clears out every previous loader generation's leftover files, downloads the
+/// current CrackSteam payload and drops it in as `dwmapi.dll` (the exact name confirmed side-
+/// loading into steam.exe on this machine), then starts Steam back up. `progress(step, label)`
+/// fires once per stage (`net::CRACKSTEAM_TOTAL_STEPS` stages total) so the UI can show a real bar
+/// instead of a spinner.
+pub fn install_cracksteam(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<String, String> {
+    let mut log = crate::applog::AddLog::for_task("cracksteam install");
+    log.step(format!("steam root: {}", steam_root.display()));
+    let target = steam_root.join("dwmapi.dll");
+
+    progress(1, "Checking CrackSteam…");
+    log.step(format!("GET {CRACKSTEAM_DLL_URL}"));
+    let bytes = crate::http::get(CRACKSTEAM_DLL_URL, 60, 64 * 1024 * 1024).map_err(|e| {
+        log.step(format!("download FAILED: {e}"));
+        log.flush();
+        format!("couldn't download CrackSteam: {e}")
+    })?;
+    if bytes.len() < 500_000 {
+        log.step(format!("download looked too small ({} bytes) - aborting before install", bytes.len()));
+        log.flush();
+        return Err("the downloaded file is too small to be the real payload - aborting".to_string());
+    }
+    log.step(format!("downloaded {} byte(s)", bytes.len()));
+
+    let already_installed = fs::metadata(&target).map(|m| m.len() as usize == bytes.len()).unwrap_or(false);
+    if already_installed {
+        log.step(format!("{} already matches the current build's size exactly - treating as installed", target.display()));
+        if !is_steam_running() {
+            progress(5, "Starting Steam…");
+            let launch = launch_steam(steam_root);
+            match &launch {
+                Ok(_) => log.step("steam launched"),
+                Err(e) => log.step(format!("steam launch FAILED: {e}")),
+            }
+            log.flush();
+            launch?;
+        } else {
+            progress(5, "Already installed.");
+            log.flush();
+        }
+        return Ok("CrackSteam is already installed and matches the latest build - nothing to change.".to_string());
+    }
+
+    progress(2, "Stopping Steam…");
+    if is_steam_running() {
+        let stopped = close_steam_gracefully(steam_root);
+        log.step(format!("steam stop: {}", if stopped { "ok" } else { "still running, continuing anyway" }));
+    } else {
+        log.step("steam wasn't running");
+    }
+
+    progress(3, "Removing old loader files…");
+    let mut removed = 0u32;
+    for name in OLD_LOADER_FILES {
+        let p = steam_root.join(name);
+        if p.is_file() {
+            match fs::remove_file(&p) {
+                Ok(()) => {
+                    removed += 1;
+                    log.step(format!("removed {name}"));
+                }
+                Err(e) => log.step(format!("couldn't remove {name}: {e}")),
+            }
+        }
+    }
+
+    progress(4, "Installing CrackSteam…");
+    if let Err(e) = fs::write(&target, &bytes) {
+        log.step(format!("write FAILED: {e}"));
+        log.flush();
+        return Err(format!("couldn't write {}: {e}", target.display()));
+    }
+    log.step(format!("wrote {}", target.display()));
+
+    progress(5, "Starting Steam…");
+    let launch = launch_steam(steam_root);
+    match &launch {
+        Ok(_) => log.step("steam launched"),
+        Err(e) => log.step(format!("steam launch FAILED: {e}")),
+    }
+    log.flush();
+    launch?;
+
+    Ok(format!("CrackSteam is now finally added ({removed} old file(s) removed, {} bytes installed).", bytes.len()))
+}
+
 pub fn open_folder(path: &Path) -> Result<(), String> {
     let _ = fs::create_dir_all(path);
     #[cfg(windows)]
@@ -654,14 +747,28 @@ pub fn has_game_via_paws(appid: u64) -> bool {
 /// `.lua` or a `.zip` bundle (extracted with the vendored 7za, see `sevenzip`). Only falls back to
 /// the `paws` CLI if config.yaml can't be found at all, same as `has_game`/`remove_game`.
 pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> {
+    let mut log = crate::applog::AddLog::new(appid);
+    let result = add_game_via_paws_logged(appid, game_name, &mut log);
+    log.flush();
+    result
+}
+
+fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog::AddLog) -> Result<String, String> {
+    log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors"));
     let (data, ext) = fetch_game_bundle(appid)?;
+    log.step(format!("bundle fetched: {} byte(s), ext={ext}", data.len()));
     let steam_root = resolve_steam_path(None);
     let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
+    if let Some(root) = steam_root {
+        log.step(format!("steam root: {}", root.display()));
+    } else {
+        log.step("steam root not found/not a directory");
+    }
 
     if crate::paws_config::find_config_path().is_some() {
         if ext == "lua" {
             let text = String::from_utf8(data).map_err(|_| "bundle isn't valid utf-8 lua text".to_string())?;
-            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root);
+            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root, log);
         }
         let work = std::env::temp_dir().join(format!("steambro_bundle_{appid}"));
         let _ = fs::remove_dir_all(&work);
@@ -672,8 +779,10 @@ pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> 
 
         let lua_files = crate::sevenzip::find_files_by_ext(&work, "lua");
         let manifest_files = crate::sevenzip::find_files_by_ext(&work, "manifest");
+        log.step(format!("zip extracted: {} lua file(s), {} manifest file(s)", lua_files.len(), manifest_files.len()));
         if lua_files.is_empty() && manifest_files.is_empty() {
             let _ = fs::remove_dir_all(&work);
+            log.step("bundle had neither a .lua nor a .manifest file - aborting");
             return Err("bundle didn't contain a .lua or .manifest file".into());
         }
         let mut lua_text = String::new();
@@ -683,10 +792,11 @@ pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> 
                 lua_text.push_str(&text);
             }
         }
-        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root);
+        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root, log);
         let _ = fs::remove_dir_all(&work);
         return result;
     }
+    log.step("config.yaml not found anywhere - falling back to the paws CLI");
 
     let tmp_path = std::env::temp_dir().join(format!("steambro_paws_{appid}.{ext}"));
     fs::write(&tmp_path, &data).map_err(|e| format!("Failed to stage bundle: {e}"))?;

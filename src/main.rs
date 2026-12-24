@@ -2,17 +2,20 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod applog;
 mod http;
 mod images;
 mod net;
 mod paws_config;
 mod sevenzip;
+mod sls_build;
 mod steam;
 mod steam_local;
 mod store;
 mod theme;
 mod tickets;
 mod ui;
+mod vdf;
 
 use std::fs;
 use std::path::{Path, PathBuf};

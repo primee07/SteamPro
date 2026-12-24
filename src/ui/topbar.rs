@@ -5,6 +5,7 @@ use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 
 use crate::app::{APP_VERSION, Img, SteamBro, View};
+use crate::net;
 use crate::store;
 use crate::theme;
 use crate::ui::widgets::{self, BtnVariant};
@@ -730,7 +731,7 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     let scrim = ui.interact(ui.make_id("csm-scrim"), screen, Sense::Click);
     let pop = ui.ctx.animate_bool(Id::new("csm-pop"), true, Tuning::SMOOTH);
     ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
-    let mut close = scrim.clicked();
+    let mut close = scrim.clicked() && !app.cracksteam_busy;
 
     let card_r = {
         let base = Rect::from_center_size(screen.center(), vec2(440.0, 224.0));
@@ -739,14 +740,21 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     let _ = ui.glass(Id::new("csm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
     let _ = ui.interact(ui.make_id("csm-block"), card_r, Sense::Hover);
 
+    let done = app.cracksteam_result.is_some();
+    let failed = matches!(app.cracksteam_result, Some(Err(_)));
     let title_l = ui.layout_text("Apply CrackSteam", &TextStyle::new(14.0).weight(Weight::Bold));
-    let badge_l = ui.layout_text("COMING SOON", &TextStyle::new(9.0).weight(Weight::Bold));
-    let head_l = ui.layout_text("Available Soon", &TextStyle::new(19.0).weight(Weight::Bold));
-    let msg_l = ui.layout_text(
-        "CrackSteam tools are not available in this build yet. A future SteamBro update will bring them right here.",
-        &TextStyle::new(12.0).wrap(card_r.width() - 80.0),
-    );
+    let badge_text = if failed { "FAILED" } else if done { "DONE" } else if app.cracksteam_busy { "WORKING" } else { "READY" };
+    let badge_l = ui.layout_text(badge_text, &TextStyle::new(9.0).weight(Weight::Bold));
+    let head_text = if failed { "Something went wrong" } else if done { "CrackSteam is now finally added" } else { "Replace the Steam loader" };
+    let head_l = ui.layout_text(head_text, &TextStyle::new(17.0).weight(Weight::Bold).wrap(card_r.width() - 86.0));
+    let body_text = if app.cracksteam_busy || done {
+        app.cracksteam_label.clone()
+    } else {
+        "Stops Steam, removes every old loader file (OpenSteamTool.dll, xinput1_4.dll, version.dll.disabled, dwmapi.dll, version.lib, dwmapi.lib), downloads the current CrackSteam build and starts Steam back up.".to_string()
+    };
+    let msg_l = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap(card_r.width() - 80.0));
 
+    let badge_color = if failed { theme::DANGER } else { theme::ACCENT_BRIGHT };
     {
         let mut p = ui.painter();
         p.opacity = pop;
@@ -770,9 +778,9 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
             &badge_l,
             6.0,
             Corner::Radius(4.0),
-            theme::ACCENT.alpha(0.15),
-            theme::ACCENT.alpha(0.30),
-            theme::ACCENT_BRIGHT,
+            badge_color.alpha(0.15),
+            badge_color.alpha(0.30),
+            badge_color,
         );
 
         p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
@@ -780,28 +788,47 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
         let box_r = rect(card_r.min.x + 20.0, card_r.min.y + 62.0, card_r.width() - 40.0, 102.0);
         p.fill(box_r, Corner::Radius(9.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80));
         p.stroke(box_r.shrink(0.5), Corner::Radius(9.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
-        p.icon(
-            vec2(box_r.min.x + 22.0, box_r.center().y),
-            22.0,
-            Icon::Flash,
-            theme::ACCENT_BRIGHT,
-        );
+        p.icon(vec2(box_r.min.x + 22.0, box_r.min.y + 24.0), 22.0, Icon::Flash, badge_color);
         let tx = box_r.min.x + 46.0;
-        p.text(vec2(tx, box_r.min.y + 20.0), &head_l, theme::ACCENT_BRIGHT);
-        p.text(vec2(tx, box_r.min.y + 52.0), &msg_l, theme::TEXT_DIM);
+        p.text(vec2(tx, box_r.min.y + 14.0), &head_l, if failed { theme::DANGER } else { theme::ACCENT_BRIGHT });
+        p.text(vec2(tx, box_r.min.y + 14.0 + head_l.size.y + 8.0), &msg_l, theme::TEXT_DIM);
+
+        if app.cracksteam_busy || done {
+            let bar_r = rect(box_r.min.x + 20.0, box_r.max.y - 16.0, box_r.width() - 40.0, 6.0);
+            let total = net::CRACKSTEAM_TOTAL_STEPS as f32;
+            let frac = (app.cracksteam_step as f32 / total).clamp(0.0, 1.0);
+            p.fill(bar_r, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.08));
+            if frac > 0.0 {
+                let fill_r = rect(bar_r.min.x, bar_r.min.y, bar_r.width() * frac, bar_r.height());
+                p.fill(fill_r, Corner::Capsule, if failed { theme::DANGER } else { badge_color });
+            }
+        }
     }
 
     let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
-    if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
+    if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() && !app.cracksteam_busy {
         close = true;
     }
-    let ok_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
-    if widgets::glass_button(&mut ui, "csm-ok", ok_r, "Close", None, BtnVariant::Primary, 8.0, true).clicked() {
-        close = true;
+
+    if !app.cracksteam_busy && !done {
+        let cancel_r = rect(card_r.max.x - 20.0 - 82.0 - 8.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-cancel", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {
+            close = true;
+        }
+        let start_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-start", start_r, "Start", Some(Icon::Flash), BtnVariant::Primary, 8.0, true).clicked() {
+            app.start_cracksteam_install();
+        }
+    } else if done {
+        let ok_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-ok", ok_r, "Close", None, BtnVariant::Primary, 8.0, true).clicked() {
+            close = true;
+        }
     }
 
     if close {
         app.cracksteam_open = false;
+        app.cracksteam_result = None;
     }
 }
 

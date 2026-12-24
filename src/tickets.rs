@@ -15,14 +15,31 @@ fn ticket_cache_dir() -> Option<PathBuf> {
 }
 
 /// Fetches and installs the ticket pair for `appid` using the stored API key. Returns a short
-/// status string on success.
+/// status string on success. Every step (whether the mint actually happened, what came back, and
+/// where the files landed) goes into the same local add-game log steambro's add flow writes, so
+/// "is a ticket even being made" never has to be guessed at again.
 pub fn fetch_and_install(appid: u64, api_key: &str) -> Result<String, String> {
+    let mut log = crate::applog::AddLog::new(appid);
+    log.step("--- ticket fetch ---");
+    let result = fetch_and_install_logged(appid, api_key, &mut log);
+    match &result {
+        Ok(msg) => log.step(format!("ticket fetch result: ok - {msg}")),
+        Err(e) => log.step(format!("ticket fetch result: FAILED - {e}")),
+    }
+    log.flush();
+    result
+}
+
+fn fetch_and_install_logged(appid: u64, api_key: &str, log: &mut crate::applog::AddLog) -> Result<String, String> {
     if api_key.trim().is_empty() {
+        log.step("no API key stored - skipping ticket mint");
         return Err("no API key added yet".into());
     }
     let cache_dir = ticket_cache_dir().ok_or_else(|| "couldn't resolve %AppData%".to_string())?;
+    log.step(format!("ticket cache dir: {}", cache_dir.display()));
 
     let body = format!("{{\"appId\":\"{appid}\"}}");
+    log.step(format!("POST {TICKET_ENDPOINT} appId={appid}"));
     let zip_bytes = crate::http::post_with_headers(
         TICKET_ENDPOINT,
         "SteamBro/1.0.7",
@@ -41,6 +58,7 @@ pub fn fetch_and_install(appid: u64, api_key: &str) -> Result<String, String> {
             e
         }
     })?;
+    log.step(format!("ticket zip received: {} byte(s)", zip_bytes.len()));
 
     let work = std::env::temp_dir().join(format!("steambro_tickets_{appid}"));
     let _ = std::fs::remove_dir_all(&work);
@@ -54,11 +72,17 @@ pub fn fetch_and_install(appid: u64, api_key: &str) -> Result<String, String> {
     let mut copied = 0u32;
     for name in [format!("ticket_{appid}.yaml"), format!("encryptedTicket_{appid}.yaml")] {
         let from = find_in(&work, &name);
-        if let Some(from) = from {
-            let to = cache_dir.join(&name);
-            if std::fs::copy(&from, &to).is_ok() {
-                copied += 1;
+        match from {
+            Some(from) => {
+                let to = cache_dir.join(&name);
+                if std::fs::copy(&from, &to).is_ok() {
+                    copied += 1;
+                    log.step(format!("ticket file installed: {name}"));
+                } else {
+                    log.step(format!("ticket file FAILED to copy: {name}"));
+                }
             }
+            None => log.step(format!("ticket zip did not contain {name}")),
         }
     }
     let _ = std::fs::remove_dir_all(&work);
