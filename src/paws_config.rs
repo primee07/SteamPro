@@ -218,21 +218,23 @@ fn parse_manifest_filename(name: &str) -> Option<(u64, u64)> {
     Some((depot, manifest))
 }
 
-/// `%AppData%\SLSsteam\config.yaml` - confirmed straight from this build's own source
-/// (`config.cpp::getConfigDir`, Windows branch): it only ever checks `%APPDATA%\SLSsteam` (and
-/// `%USERPROFILE%\.config\SLSsteam` as its own fallback). `SLSCrackSteam` was a wrong assumption
-/// carried over from a different fork's naming and never matched what this hook actually reads -
-/// every add this tool made while that was the primary path landed in a file the hook never
-/// looked at, which is why a provably-correct config.yaml still never showed up in Steam.
+/// `%AppData%\SLSsteam\config.yaml`, then `%USERPROFILE%\.config\SLSsteam\config.yaml` - this is
+/// the exact, only fallback chain the real hook's own source uses (`config.cpp::getConfigDir`,
+/// Windows branch). `SLSCrackSteam` was a wrong assumption carried over from a different fork's
+/// naming and never matched what this hook actually reads - dropped entirely, not even as a
+/// fallback, so nothing this tool writes can ever land in a file the hook doesn't look at again.
 pub fn find_config_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let primary = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
-    if primary.is_file() {
-        return Some(primary);
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let primary = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
+        if primary.is_file() {
+            return Some(primary);
+        }
     }
-    let legacy = PathBuf::from(&appdata).join("SLSCrackSteam").join("config.yaml");
-    if legacy.is_file() {
-        return Some(legacy);
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let fallback = PathBuf::from(&profile).join(".config").join("SLSsteam").join("config.yaml");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
     }
     None
 }
@@ -531,7 +533,7 @@ pub fn add_bundle_native(
     steam_root: Option<&Path>,
     log: &mut crate::applog::AddLog,
 ) -> Result<String, String> {
-    let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
+    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
     log.step(format!("config.yaml resolved at {}", path.display()));
     let bundle = parse_lua(lua_text);
     log.step(format!(
@@ -699,7 +701,7 @@ fn remove_id_from_list(lines: &mut Vec<String>, section: &str, id: u64) -> u64 {
 /// plain appid-based remove in paws itself - a depot key shared with another still-added game
 /// must not disappear just because this one did.
 pub fn remove_game_native(appid: u64) -> Result<u64, String> {
-    let path = find_config_path().ok_or_else(|| "SLSsteam/SLSCrackSteam config.yaml not found".to_string())?;
+    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
     let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
     let mut removed = 0u64;
     removed += remove_id_from_list(&mut lines, "AdditionalApps", appid);

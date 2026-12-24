@@ -8,8 +8,8 @@ use std::path::PathBuf;
 const TICKET_ENDPOINT: &str = "https://vesperdownloader.online/api/app/sls-ticket";
 
 fn ticket_cache_dir() -> Option<PathBuf> {
-    // same config.yaml this tool already resolves (SLSsteam first, SLSCrackSteam fallback) -
-    // the cache directory sits right next to it.
+    // same config.yaml this tool already resolves (SLSsteam, the only path the real hook
+    // reads) - the cache directory sits right next to it.
     let config = crate::paws_config::find_config_path()?;
     Some(config.parent()?.join("cache"))
 }
