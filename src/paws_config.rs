@@ -559,21 +559,35 @@ pub fn add_bundle_native(
     let entry_name = |id: u64| bundle.names.get(&id).cloned().unwrap_or_else(|| name.to_string());
 
     let build_keys = steam_root.map(crate::sls_build::build_keys).unwrap_or_default();
-    let ownership_section = if build_keys.contains(&"AdditionalPackageApps") { "AdditionalPackageApps" } else { "AdditionalApps" };
+    let package_capable = build_keys.contains(&"AdditionalPackageApps");
     log.step(format!(
         "SLSsteam build: {} (private keys detected: {})",
         if build_keys.is_empty() { "public / not found" } else { "private" },
         if build_keys.is_empty() { "none".to_string() } else { build_keys.join(", ") }
     ));
-    log.step(format!("ownership row for appid {appid} routed to {ownership_section}"));
 
     // only the one resolved game appid gets the ownership-override row - every other id the
     // bundle names (variant/branch appids, DLC-like sub-apps) only ever goes in AppIds, exactly
     // like paws' plan.py: dumping all of them into AdditionalApps/AdditionalPackageApps forces an
-    // owner-id override on ids that were never meant to carry one
+    // owner-id override on ids that were never meant to carry one.
+    // writes AdditionalApps unconditionally, not instead-of AdditionalPackageApps: paws documents
+    // the latter as this build's preferred download path, but that's reverse-engineered knowledge
+    // about a different upstream build, not something confirmed against this exact SLSCrackSteam
+    // fork - confirmed live (2026-12-24) that AdditionalPackageApps alone left a fully-correct,
+    // fully-unlocked game (config.yaml/config.vdf/manifests/ticket all verified present, hook
+    // loaded, steam freshly restarted) completely invisible to Steam's own library search. the
+    // only real cost of also writing AdditionalApps is the owner-id override breaking downloads
+    // for a game already owned/shared - moot here since every game this app adds is unowned.
     let mut added = 0usize;
-    if ensure_list_entry(&mut lines, ownership_section, appid, &entry_name(appid)) {
+    if ensure_list_entry(&mut lines, "AdditionalApps", appid, &entry_name(appid)) {
         added += 1;
+    }
+    log.step(format!("ownership row for appid {appid} written to AdditionalApps"));
+    if package_capable {
+        if ensure_list_entry(&mut lines, "AdditionalPackageApps", appid, &entry_name(appid)) {
+            added += 1;
+        }
+        log.step("also written to AdditionalPackageApps (build supports it)");
     }
     ensure_scalar_yes(&mut lines, "UseWhitelist");
     for a in &real_apps {
