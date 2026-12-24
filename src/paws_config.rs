@@ -696,16 +696,75 @@ fn remove_id_from_list(lines: &mut Vec<String>, section: &str, id: u64) -> u64 {
     removed
 }
 
-/// Removes every row this appid could own across the sections `add_game_native` writes to.
-/// Depot-scoped sections (keyed by depot id, not appid) are left alone on purpose, same as a
-/// plain appid-based remove in paws itself - a depot key shared with another still-added game
-/// must not disappear just because this one did.
-pub fn remove_game_native(appid: u64) -> Result<u64, String> {
+/// The game's own display name, read back off whichever ownership-ish section still has a row
+/// for `appid` - the same lookup paws' own `_name_for()` does. Needed before removing anything,
+/// since once the appid's own rows are gone there's no way left to recognize which depot-keyed
+/// rows (comment-tagged with this same name) belong to it.
+fn resolved_name(lines: &[String], appid: u64) -> Option<String> {
+    let needle = appid.to_string();
+    for section in ["AppIds", "AdditionalApps", "AdditionalPackageApps"] {
+        let Some(header) = section_header_index(lines, section) else { continue };
+        let end = block_end(lines, header);
+        for l in &lines[header + 1..end] {
+            let Some(rest) = l.trim_start().strip_prefix('-') else { continue };
+            let mut parts = rest.splitn(2, '#');
+            if parts.next().unwrap_or("").trim() != needle {
+                continue;
+            }
+            if let Some(name) = parts.next().map(str::trim).filter(|n| !n.is_empty()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The id a `- id # name` or `id: value # name` data row is keyed by, or `None` for a line that
+/// isn't a data row (blank, a pure `#` comment, a section header).
+fn row_key(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix('-') {
+        return Some(rest.trim().split('#').next().unwrap_or("").trim().to_string());
+    }
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    let (k, _) = t.split_once(':')?;
+    let k = k.trim();
+    (!k.is_empty()).then(|| k.to_string())
+}
+
+/// Removes every row this appid could own, matching paws' own `games/remove.py::REMOVE_SECTIONS`
+/// exactly: the game's own appid can turn up as the key in `DecryptionKeys`/`ManifestIds`/
+/// `AppTokens`/`AdditionalDepots` too (`addappid(appid, flag, "key")` on a single-depot game), not
+/// just in the ownership/whitelist sections. Depot-keyed rows for this game's *other* depots have
+/// no appid of their own to match on - those are found instead by their trailing `# name` comment
+/// matching this game's own resolved name, the closest thing this tool has to paws' own undo
+/// journal (which records exactly which depot ids a given add wrote). A depot shared with another
+/// still-added game keeps that other game's name as its comment, so it's never touched here.
+/// When `steam_root` is given, also clears the matching `config.vdf` depot keys and depotcache
+/// manifest files, same cleanup paws' own `apply_remove` does.
+pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, String> {
     let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
     let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+
+    let name = resolved_name(&lines, appid);
     let mut removed = 0u64;
-    removed += remove_id_from_list(&mut lines, "AdditionalApps", appid);
-    removed += remove_id_from_list(&mut lines, "AppIds", appid);
+
+    for section in [
+        "AdditionalApps",
+        "AdditionalPackageApps",
+        "AppIds",
+        "ManifestIds",
+        "AppTokens",
+        "FakeAppIds",
+        "DepotBlacklist",
+        "AdditionalDepots",
+        "DecryptionKeys",
+    ] {
+        removed += remove_id_from_list(&mut lines, section, appid);
+    }
+
     if let Some(header) = section_header_index(&lines, "DlcData") {
         let end = block_end(&lines, header);
         let key = format!("{appid}:");
@@ -718,10 +777,80 @@ pub fn remove_game_native(appid: u64) -> Result<u64, String> {
             removed += 1;
         }
     }
+
+    let mut depot_ids: Vec<String> = Vec::new();
+    let mut manifest_pairs: Vec<(String, String)> = Vec::new();
+    if let Some(name) = &name {
+        for section in ["DecryptionKeys", "ManifestIds", "AdditionalDepots"] {
+            let Some(header) = section_header_index(&lines, section) else { continue };
+            let mut i = header + 1;
+            loop {
+                let end = block_end(&lines, header);
+                if i >= end.min(lines.len()) {
+                    break;
+                }
+                let comment = lines[i].split_once('#').map(|(_, c)| c.trim().to_string());
+                if comment.as_deref() != Some(name.as_str()) {
+                    i += 1;
+                    continue;
+                }
+                let Some(key) = row_key(&lines[i]) else {
+                    i += 1;
+                    continue;
+                };
+                if section == "ManifestIds" {
+                    if let Some(value) = lines[i].trim_start().split_once(':').and_then(|(_, v)| v.split('#').next()).map(str::trim) {
+                        manifest_pairs.push((key.clone(), value.to_string()));
+                    }
+                }
+                depot_ids.push(key);
+                lines.remove(i);
+                removed += 1;
+            }
+        }
+
+        // sibling/variant appids this add wrote (a demo, a deluxe edition, a bonus-content id -
+        // anything besides the one resolved "main" appid) have no appid of their own to match on
+        // either, same problem as the depot-keyed sections above - they went into AppIds (and, on
+        // this build, AdditionalApps/AdditionalPackageApps too) carrying the game's own name as
+        // their comment, so they're found and removed the same way. unlike the depot-keyed rows
+        // above, these aren't real depot ids and must never feed vdf/manifest cleanup.
+        for section in ["AppIds", "AdditionalApps", "AdditionalPackageApps"] {
+            let Some(header) = section_header_index(&lines, section) else { continue };
+            let mut i = header + 1;
+            loop {
+                let end = block_end(&lines, header);
+                if i >= end.min(lines.len()) {
+                    break;
+                }
+                let comment = lines[i].split_once('#').map(|(_, c)| c.trim().to_string());
+                if comment.as_deref() != Some(name.as_str()) {
+                    i += 1;
+                    continue;
+                }
+                lines.remove(i);
+                removed += 1;
+            }
+        }
+    }
+
     if removed == 0 {
         return Ok(0);
     }
     write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+
+    if let Some(root) = steam_root {
+        if !depot_ids.is_empty() {
+            let _ = crate::vdf::remove_depot_keys(root, &depot_ids);
+        }
+        for (depot, manifest) in &manifest_pairs {
+            let filename = format!("{depot}_{manifest}.manifest");
+            for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
+                let _ = fs::remove_file(dir.join(&filename));
+            }
+        }
+    }
+
     Ok(removed)
 }
 

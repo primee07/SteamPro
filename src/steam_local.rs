@@ -854,7 +854,9 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog
 /// CLI (`paws --no-update remove <appid> --json`) when it isn't - same reasoning as the add path.
 pub fn remove_game_via_paws(appid: u64) -> Result<u64, String> {
     if crate::paws_config::find_config_path().is_some() {
-        return crate::paws_config::remove_game_native(appid);
+        let steam_root = resolve_steam_path(None);
+        let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
+        return crate::paws_config::remove_game_native(appid, steam_root);
     }
     let output = paws_command()
         .args(["--no-update", "remove", &appid.to_string(), "--json"])

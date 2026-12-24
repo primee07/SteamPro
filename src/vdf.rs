@@ -230,6 +230,65 @@ pub fn inject_depot_keys(steam_root: &Path, depots: &[(String, String)]) -> Resu
     Ok((injected, verified))
 }
 
+/// Finds a depot's whole `"<id>" { ... }` block, start offset back at the line it begins on so
+/// the removed span doesn't leave a blank line behind - mirrors `steam/vdf.py::_find_block`.
+fn find_whole_block(content: &str, depot_id: &str) -> Option<(usize, usize)> {
+    let needle = format!("\"{depot_id}\"");
+    let bytes = content.as_bytes();
+    let mut search_from = 0usize;
+    loop {
+        let match_pos = find_quoted(content, search_from, &needle)?;
+        let mut i = match_pos + needle.len();
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'{' {
+            search_from = match_pos + needle.len();
+            continue;
+        }
+        let open_end = i + 1;
+        let mut depth = 0i32;
+        let mut j = open_end;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth == 0 {
+                        let start = content[..match_pos].rfind('\n').map(|x| x + 1).unwrap_or(0);
+                        return Some((start, j + 1));
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        return None;
+    }
+}
+
+/// Removes each depot's whole block from `config.vdf` - same job `steam/vdf.py::remove_depot_keys`
+/// does when a game is removed, so a cleared-out game stops leaving stale decryption keys behind
+/// for depot ids nothing else references.
+pub fn remove_depot_keys(steam_root: &Path, depot_ids: &[String]) -> Result<Vec<String>, String> {
+    if depot_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = config_vdf_path(steam_root).ok_or_else(|| "no config.vdf, steam not found".to_string())?;
+    let mut content = std::fs::read_to_string(&path).map_err(|e| format!("couldn't read config.vdf: {e}"))?;
+    let mut removed = Vec::new();
+    for depot_id in depot_ids {
+        if let Some((start, end)) = find_whole_block(&content, depot_id) {
+            content = format!("{}{}", &content[..start], &content[end..]);
+            removed.push(depot_id.clone());
+        }
+    }
+    if !removed.is_empty() {
+        atomic_write(&path, &content)?;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
