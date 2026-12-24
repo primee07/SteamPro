@@ -847,7 +847,7 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
     let mut close = scrim.clicked();
 
     let card_r = {
-        let base = Rect::from_center_size(screen.center(), vec2(440.0, 236.0));
+        let base = Rect::from_center_size(screen.center(), vec2(440.0, 268.0));
         Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
     };
     let _ = ui.glass(Id::new("akm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
@@ -893,6 +893,17 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
     if widgets::glass_button(&mut ui, "akm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
         close = true;
     }
+
+    let buy_l = ui.layout_text("Buy an API key: discord.gg/vhemXahBXM", &TextStyle::new(11.5).weight(Weight::Medium));
+    let buy_r = rect(card_r.min.x + 20.0, card_r.min.y + 168.0, buy_l.size.x + 8.0, buy_l.size.y + 6.0);
+    let buy_resp = ui.interact(ui.make_id("akm-buy-link"), buy_r, Sense::Click);
+    if buy_resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    if buy_resp.clicked() {
+        app.open_buy_key_link(ui.ctx);
+    }
+    ui.painter().text(vec2(buy_r.min.x, buy_r.min.y + 3.0), &buy_l, if buy_resp.hovered { theme::ACCENT_BRIGHT } else { theme::ACCENT });
     let save_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
     let cancel_r = rect(save_r.min.x - 8.0 - 82.0, save_r.min.y, 82.0, 34.0);
     if widgets::glass_button(&mut ui, "akm-cancel", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {

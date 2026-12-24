@@ -701,7 +701,7 @@ fn machine_uuid() -> String {
 }
 
 /// What `fetch_game_bundle` got back on top of the raw bundle bytes - the monthly download quota
-/// is enforced server-side (20/month per hwid, 100/month with a valid API key), and the server
+/// is enforced server-side (35/month per hwid, 100/month with a valid API key), and the server
 /// hands the remaining count and whether a supplied key turned out dead back as response headers.
 struct BundleFetch {
     data: Vec<u8>,

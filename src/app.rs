@@ -298,6 +298,12 @@ impl SteamBro {
         }
     }
 
+    pub fn open_buy_key_link(&mut self, ctx: &mut Context) {
+        if let Err(e) = crate::http::open_external("https://discord.gg/vhemXahBXM") {
+            ctx.toast(Some(Icon::Warning), e);
+        }
+    }
+
     pub fn has_game(&self, appid: u64) -> bool {
         self.paws_status_cache.get(&appid).copied().unwrap_or(false)
     }
@@ -461,7 +467,7 @@ impl SteamBro {
         if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
             net::spawn_key_status(net, key);
         }
-        ctx.toast(Some(Icon::Check), "API key saved.".to_string());
+        ctx.toast(Some(Icon::Check), "API key saved - your monthly lua download limit is now 100 (up from 35), plus online-play tickets.".to_string());
     }
 
     pub fn remove_api_key(&mut self, ctx: &mut Context) {
