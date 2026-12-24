@@ -571,6 +571,77 @@ pub fn add_bundle_native(
         if build_keys.is_empty() { "none".to_string() } else { build_keys.join(", ") }
     ));
 
+    // A mirror's depot set for the same game can shift between fetches (region/DLC depots come
+    // and go) - a prior add's rows for a depot the current bundle no longer lists never got
+    // removed, since the ensure_* calls below only ever add/overwrite rows the NEW bundle names.
+    // Steam still tries to download every depot id its own AdditionalDepots config carries,
+    // whether or not we still have a key for it - a stale, keyless row is exactly a "content is
+    // encrypted"/"Missing decryption key" failure waiting to happen, confirmed directly against
+    // Jack's machine: Onimusha's config.yaml carried AdditionalDepots rows for 3 depot ids the
+    // live bundle fetch no longer mentions anywhere, with no matching DecryptionKeys entry at
+    // all. Prune every such orphan, tagged with this exact game name, before writing fresh ones.
+    let keep_depot_ids: std::collections::HashSet<u64> = bundle
+        .decryption_keys
+        .keys()
+        .chain(bundle.manifest_ids.keys())
+        .chain(real_apps.iter())
+        .copied()
+        .chain(std::iter::once(appid))
+        .collect();
+    let mut pruned_depot_ids: Vec<String> = Vec::new();
+    let mut pruned_manifest_pairs: Vec<(String, String)> = Vec::new();
+    for section in ["AdditionalDepots", "DecryptionKeys", "ManifestIds"] {
+        loop {
+            let Some(header) = section_header_index(&lines, section) else { break };
+            let end = block_end(&lines, header);
+            let mut i = header + 1;
+            let mut found = None;
+            while i < end.min(lines.len()) {
+                let comment = lines[i].split_once('#').map(|(_, c)| c.trim().to_string());
+                let Some(key) = row_key(&lines[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let Ok(id) = key.parse::<u64>() else {
+                    i += 1;
+                    continue;
+                };
+                if comment.as_deref() == Some(name) && !keep_depot_ids.contains(&id) {
+                    found = Some((i, key));
+                    break;
+                }
+                i += 1;
+            }
+            let Some((i, key)) = found else { break };
+            if section == "ManifestIds"
+                && let Some(value) = lines[i].trim_start().split_once(':').and_then(|(_, v)| v.split('#').next()).map(str::trim)
+            {
+                pruned_manifest_pairs.push((key.clone(), value.to_string()));
+            }
+            if section == "AdditionalDepots" {
+                pruned_depot_ids.push(key);
+            }
+            lines.remove(i);
+        }
+    }
+    if !pruned_depot_ids.is_empty() || !pruned_manifest_pairs.is_empty() {
+        log.step(format!(
+            "pruned {} stale depot row(s) no longer in this bundle fetch",
+            pruned_depot_ids.len().max(pruned_manifest_pairs.len())
+        ));
+        if let Some(root) = steam_root {
+            if !pruned_depot_ids.is_empty() {
+                let _ = crate::vdf::remove_depot_keys(root, &pruned_depot_ids);
+            }
+            for (depot, manifest) in &pruned_manifest_pairs {
+                let filename = format!("{depot}_{manifest}.manifest");
+                for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
+                    let _ = fs::remove_file(dir.join(&filename));
+                }
+            }
+        }
+    }
+
     // only the one resolved game appid gets the ownership-override row - every other id the
     // bundle names (variant/branch appids, DLC-like sub-apps) only ever goes in AppIds, exactly
     // like paws' plan.py: dumping all of them into AdditionalApps/AdditionalPackageApps forces an
