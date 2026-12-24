@@ -228,9 +228,19 @@ pub fn install_cracksteam(steam_root: &Path, mut progress: impl FnMut(u8, &str))
                 std::thread::sleep(Duration::from_secs(2));
             }
             Err(e) => {
-                log.step(format!("download FAILED after {attempt} attempt(s): {e}"));
-                log.flush();
-                return Err(format!("couldn't download CrackSteam: {e}"));
+                // this exact redirect (github.com -> a release-assets.githubusercontent.com 302
+                // with a mid-handshake TLS renegotiation) has been confirmed to hang WinHTTP past
+                // any timeout while curl.exe's own schannel usage completes in seconds - fall back
+                // to it rather than fail outright once the normal client has genuinely given up.
+                log.step(format!("WinHTTP download failed after {attempt} attempt(s): {e} - falling back to curl.exe"));
+                match crate::http::get_via_curl(CRACKSTEAM_DLL_URL, 60, 64 * 1024 * 1024) {
+                    Ok(b) => break b,
+                    Err(curl_err) => {
+                        log.step(format!("curl.exe fallback also FAILED: {curl_err}"));
+                        log.flush();
+                        return Err(format!("couldn't download CrackSteam: {e}"));
+                    }
+                }
             }
         }
     };

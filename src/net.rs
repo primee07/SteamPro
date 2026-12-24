@@ -324,13 +324,17 @@ pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<Strin
                 },
                 None => msg,
             };
+            // the hook itself watches config.yaml and restarts Steam the moment it changes
+            // (confirmed in its own source, config.cpp's triggerLoaderRestart) - restarting it
+            // again here raced that and showed up as Steam visibly bouncing twice. only step in
+            // when Steam isn't running at all, since nothing is watching the file in that case.
             if crate::steam_local::is_steam_running() {
-                match crate::steam_local::restart_steam(&steam_path) {
-                    Ok(_) => format!("{msg} Restarted Steam to apply it."),
-                    Err(e) => format!("{msg} (couldn't restart Steam: {e})"),
-                }
-            } else {
                 msg
+            } else {
+                match crate::steam_local::launch_steam(&steam_path) {
+                    Ok(_) => format!("{msg} Started Steam to apply it."),
+                    Err(e) => format!("{msg} (couldn't start Steam: {e})"),
+                }
             }
         });
         em.emit(Event::PawsAddFinished { appid, result });

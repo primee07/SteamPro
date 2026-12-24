@@ -38,14 +38,46 @@ pub fn open_external(url: &str) -> Result<(), String> {
     imp::open_external(url)
 }
 
+/// Last-resort GET via the `curl.exe` every Windows 10 1803+/11 ships in `System32` - confirmed
+/// directly on this machine that some GitHub release-asset redirects (a 302 to
+/// release-assets.githubusercontent.com with mid-handshake TLS renegotiation) make WinHTTP hang
+/// past any timeout while curl's own schannel usage completes in a few seconds. Used only as a
+/// final fallback after the normal WinHTTP path has already failed, not the default path.
+pub fn get_via_curl(url: &str, timeout_secs: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("steambro_curlfetch_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("curl.exe");
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sL", "-f", "--max-time", &timeout_secs.to_string(), "-o"]).arg(&tmp).arg(url);
+    let status = cmd.status().map_err(|e| format!("couldn't run curl.exe: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("curl.exe exited with {status}"));
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("curl.exe produced no readable output: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.len() > max_bytes {
+        return Err("response too large".to_string());
+    }
+    Ok(bytes)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
     };
 
     struct Handle(*mut c_void);
@@ -125,6 +157,27 @@ mod imp {
         timeout_secs: u32,
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
+        // automatic proxy detection (WPAD) can hang well past any timeout on a machine running a
+        // VPN/proxy client (e.g. Cloudflare WARP) - confirmed on this exact machine: a plain curl
+        // to the same URL (no proxy auto-detection at all) completed in seconds while this path
+        // returned OS error 12002 even with a 120s timeout. one retry with proxy detection turned
+        // off entirely recovers that case without needing a real proxy to go unconfigured.
+        match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes) {
+            Ok(v) => Ok(v),
+            Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes),
+        }
+    }
+
+    fn request_with_access_type(
+        access_type: u32,
+        verb_str: &str,
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u32,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
         let (secure, host, port, path) = parse_url(url)?;
         let timeout_ms = timeout_secs.saturating_mul(1000).min(i32::MAX as u32) as i32;
         unsafe {
@@ -132,7 +185,7 @@ mod imp {
             let session = Handle::new(
                 WinHttpOpen(
                     agent.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    access_type,
                     std::ptr::null(),
                     std::ptr::null(),
                     0,
