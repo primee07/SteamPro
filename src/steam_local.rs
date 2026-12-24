@@ -2,9 +2,10 @@
 //!
 //! All direct `.lua` / `.manifest` installation and removal logic has been
 //! replaced by the `paws` CLI (<https://github.com/one-eyed-queen/paws>):
-//! - Game bundles (`.zip` / `.lua` + manifests) are still fetched concurrently
-//!   using the exact mirror APIs configured in SteamBro (`Skyapi`, `Vesper`,
-//!   `Ryuu`, `Sushi`).
+//! - Game bundles (`.zip` of lua + manifests) are fetched from SteamDaddy
+//!   (`steamdaddy.duckdns.org`) - the only one of the five sources this app has
+//!   tried that actually has complete, real bundles instead of 404s or key-only
+//!   stubs.
 //! - Adding a game invokes: `paws --no-update add --file <tmp> --name <name> --json`
 //! - Removing a game invokes: `paws --no-update remove <appid> --json`
 //! - Checking if a game is added invokes: `paws --no-update remove <appid> --dry-run`
@@ -13,7 +14,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -641,87 +641,64 @@ fn paws_command() -> Command {
     cmd
 }
 
-struct Source {
-    url: String,
-    user_agent: &'static str,
-    headers: Vec<(&'static str, &'static str)>,
+const STEAMDADDY_BASE: &str = "https://steamdaddy.duckdns.org";
+const STEAMDADDY_USER_AGENT: &str = "SteamDaddy-Plugin/4.0.8";
+
+/// `SD-<machine UUID>`, the exact token shape SteamDaddy's own client sends
+/// (`(Get-WmiObject -Class Win32_ComputerSystemProduct).UUID`, prefixed `SD-`) - computed once
+/// and cached, since the machine's UUID never changes mid-run and shelling to PowerShell for it
+/// on every add would be wasteful.
+fn steamdaddy_token() -> String {
+    use std::sync::OnceLock;
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| format!("SD-{}", machine_uuid())).clone()
 }
 
-/// Fetches the game bundle (`.zip` or `.lua` + manifests) concurrently from
-/// the mirror APIs present in this app (`Skyapi`, `Vesper`, `Ryuu`, `Sushi`).
+#[cfg(windows)]
+fn machine_uuid() -> String {
+    Command::new("powershell")
+        .args(["-NoProfile", "-Command", "(Get-WmiObject -Class Win32_ComputerSystemProduct).UUID"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(not(windows))]
+fn machine_uuid() -> String {
+    "unknown".to_string()
+}
+
+/// Fetches the game bundle (always a `.zip` of lua + manifests) from SteamDaddy
+/// (`steamdaddy.duckdns.org/api/download/<appid>`) - the one real source left after the other
+/// four mirrors turned out to be dead (three 404 on every appid, not just a missing title) or
+/// stub-only (one real depot key with no manifest to go with it, even for AAA releases).
 fn fetch_game_bundle(appid: u64) -> Result<(Vec<u8>, &'static str), String> {
-    let sources = vec![
-        Source {
-            url: format!(
-                "https://raw.githubusercontent.com/skyflarefox/Skyapi/refs/heads/main/{appid}.zip"
-            ),
-            user_agent: "Mozilla/5.0",
-            headers: vec![],
-        },
-        Source {
-            url: format!("https://vesperdownloader.online/api/partner/lua?appid={appid}"),
-            user_agent: "Mozilla/5.0",
-            headers: vec![(
-                "x-api-key",
-                "zayrix_f94f99112e2dbc76add69d77ea560ba428265bfcaf8761b2",
-            )],
-        },
-        Source {
-            url: format!("http://167.235.229.108/{appid}"),
-            user_agent: "LuaTools",
-            headers: vec![],
-        },
-        Source {
-            url: format!(
-                "https://raw.githubusercontent.com/sushi-dev55-alt/sushitools-games-repo-alt/refs/heads/main/{appid}.zip"
-            ),
-            user_agent: "Mozilla/5.0",
-            headers: vec![],
-        },
-    ];
-
-    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
-    for src in sources {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let res = crate::http::get_with_headers(
-                &src.url,
-                src.user_agent,
-                &src.headers,
-                10,
-                64 * 1024 * 1024,
-            );
-            let accepted = res.ok().filter(|data| is_valid_payload(data));
-            let _ = tx.send(accepted);
-        });
-    }
-    drop(tx);
-
-    for msg in rx {
-        if let Some(bytes) = msg {
-            let ext = if is_zip(&bytes) { "zip" } else { "lua" };
-            return Ok((bytes, ext));
-        }
-    }
-
-    Err("Not found in API database for this App ID.".to_string())
+    let url = format!("{STEAMDADDY_BASE}/api/download/{appid}");
+    let token = steamdaddy_token();
+    let data = crate::http::get_with_headers(&url, STEAMDADDY_USER_AGENT, &[("X-Daddy-Token", &token)], 60, 64 * 1024 * 1024)
+        .map_err(|e| steamdaddy_error_message(&e))?;
+    let offset = data
+        .windows(4)
+        .position(|w| w == b"PK\x03\x04")
+        .ok_or_else(|| "SteamDaddy's response didn't contain a zip payload".to_string())?;
+    Ok((data[offset..].to_vec(), "zip"))
 }
 
-fn is_zip(data: &[u8]) -> bool {
-    data.len() >= 4 && data[0] == b'P' && data[1] == b'K'
-}
-
-fn is_valid_payload(data: &[u8]) -> bool {
-    if data.len() <= 50 {
-        return false;
+/// SteamDaddy's own error body is `{"success":false,"error":"<message>",...}` - surfaced through
+/// `http.rs` as `"HTTP <code>: <body>"`; pull the real message back out instead of showing the
+/// raw status+JSON to the user.
+fn steamdaddy_error_message(e: &str) -> String {
+    if let Some(json_start) = e.find('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&e[json_start..])
+        && let Some(msg) = v.get("error").and_then(|x| x.as_str())
+    {
+        return msg.to_string();
     }
-    if is_zip(data) {
-        return true;
-    }
-    let sample_len = data.len().min(500);
-    let text = String::from_utf8_lossy(&data[..sample_len]).to_ascii_lowercase();
-    let stripped = text.trim_start();
-    !text.contains("<html") && !text.contains("404 not found") && !stripped.starts_with('{')
+    e.to_string()
 }
 
 /// Checks whether `appid` is currently added, straight from config.yaml when it can be found -
