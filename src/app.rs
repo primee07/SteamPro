@@ -776,14 +776,26 @@ impl SteamBro {
                 };
                 self.images.insert(key, slot);
             }
-            Event::PawsAddFinished { appid, result } => {
+            Event::PawsAddFinished { appid, result, downloads_remaining, key_invalid } => {
                 self.paws_adding_appid = None;
+                if key_invalid && self.state.api_key.is_some() {
+                    self.state.api_key = None;
+                    self.state.save();
+                    self.key_status = None;
+                    ctx.toast(Some(Icon::Warning), "Your API key expired or was revoked - removed.".to_string());
+                }
                 match result {
                     Ok(msg) => {
                         self.paws_error = None;
                         self.paws_error_appid = None;
                         self.paws_status_cache.insert(appid, true);
-                        ctx.toast(Some(Icon::Check), msg);
+                        let tickets_remaining = self.key_status.as_ref().and_then(|r| r.as_ref().ok()).map(|k| k.remaining);
+                        let suffix = match (tickets_remaining, downloads_remaining) {
+                            (Some(t), Some(d)) => format!(" ({t} tickets, {d} downloads remaining this month)"),
+                            (None, Some(d)) => format!(" ({d} downloads remaining this month)"),
+                            _ => String::new(),
+                        };
+                        ctx.toast(Some(Icon::Check), format!("{msg}{suffix}"));
                     }
                     Err(e) => {
                         self.paws_error = Some(e.clone());
@@ -812,6 +824,13 @@ impl SteamBro {
                 }
             }
             Event::KeyStatusFetched { result } => {
+                if let Err(e) = &result
+                    && self.state.api_key.is_some()
+                {
+                    self.state.api_key = None;
+                    self.state.save();
+                    ctx.toast(Some(Icon::Warning), format!("Your API key is no longer valid ({e}) - removed."));
+                }
                 self.key_status = Some(result);
             }
             Event::PawsStatus { appid, installed } => {

@@ -33,6 +33,21 @@ pub fn post_with_headers(
     imp::request("POST", url, user_agent, extra_headers, Some(body), timeout_secs, max_bytes)
 }
 
+/// Performs a POST request, returning the body plus any of `capture_headers` the response
+/// actually carried (name -> value, case as the server sent it). Used where a caller needs a
+/// response header back (e.g. a remaining-quota count) rather than just the body.
+pub fn post_capturing_headers(
+    url: &str,
+    user_agent: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    timeout_secs: u32,
+    max_bytes: usize,
+    capture_headers: &[&str],
+) -> Result<(Vec<u8>, std::collections::HashMap<String, String>), String> {
+    imp::request_capturing("POST", url, user_agent, extra_headers, Some(body), timeout_secs, max_bytes, capture_headers)
+}
+
 /// Opens an `http(s)` or `steam://` URL with the user's default handler.
 pub fn open_external(url: &str) -> Result<(), String> {
     imp::open_external(url)
@@ -74,11 +89,12 @@ mod imp {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-        WinHttpSetTimeouts,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CUSTOM,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
     };
+    use std::collections::HashMap;
 
     struct Handle(*mut c_void);
 
@@ -157,14 +173,60 @@ mod imp {
         timeout_secs: u32,
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
+        request_capturing(verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, &[]).map(|(b, _)| b)
+    }
+
+    pub fn request_capturing(
+        verb_str: &str,
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u32,
+        max_bytes: usize,
+        capture_headers: &[&str],
+    ) -> Result<(Vec<u8>, HashMap<String, String>), String> {
         // automatic proxy detection (WPAD) can hang well past any timeout on a machine running a
         // VPN/proxy client (e.g. Cloudflare WARP) - confirmed on this exact machine: a plain curl
         // to the same URL (no proxy auto-detection at all) completed in seconds while this path
         // returned OS error 12002 even with a 120s timeout. one retry with proxy detection turned
         // off entirely recovers that case without needing a real proxy to go unconfigured.
-        match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes) {
+        match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers) {
             Ok(v) => Ok(v),
-            Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes),
+            Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers),
+        }
+    }
+
+    fn query_header(request: *mut c_void, name: &str) -> Option<String> {
+        let name_w = wide(name);
+        let mut len: u32 = 0;
+        unsafe {
+            WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_CUSTOM,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if len == 0 {
+                return None;
+            }
+            let mut buf: Vec<u16> = vec![0u16; (len as usize) / 2];
+            let ok = WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_CUSTOM,
+                name_w.as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                return None;
+            }
+            let s = String::from_utf16_lossy(&buf);
+            let s = s.trim_end_matches('\0').trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
         }
     }
 
@@ -177,7 +239,8 @@ mod imp {
         body: Option<&[u8]>,
         timeout_secs: u32,
         max_bytes: usize,
-    ) -> Result<Vec<u8>, String> {
+        capture_headers: &[&str],
+    ) -> Result<(Vec<u8>, HashMap<String, String>), String> {
         let (secure, host, port, path) = parse_url(url)?;
         let timeout_ms = timeout_secs.saturating_mul(1000).min(i32::MAX as u32) as i32;
         unsafe {
@@ -302,7 +365,13 @@ mod imp {
             if out.is_empty() {
                 return Err("empty response".into());
             }
-            Ok(out)
+            let mut captured = HashMap::new();
+            for name in capture_headers {
+                if let Some(v) = query_header(request.0, name) {
+                    captured.insert((*name).to_string(), v);
+                }
+            }
+            Ok((out, captured))
         }
     }
 
@@ -349,6 +418,19 @@ mod imp {
         _timeout_secs: u32,
         _max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
+        Err("this build only supports Windows (WinHTTP)".into())
+    }
+
+    pub fn request_capturing(
+        _verb_str: &str,
+        _url: &str,
+        _user_agent: &str,
+        _extra_headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
+        _timeout_secs: u32,
+        _max_bytes: usize,
+        _capture_headers: &[&str],
+    ) -> Result<(Vec<u8>, std::collections::HashMap<String, String>), String> {
         Err("this build only supports Windows (WinHTTP)".into())
     }
 

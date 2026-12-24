@@ -53,6 +53,8 @@ pub enum Event {
     PawsAddFinished {
         appid: u64,
         result: Result<String, String>,
+        downloads_remaining: Option<u64>,
+        key_invalid: bool,
     },
     KeyStatusFetched {
         result: Result<crate::tickets::KeyStatus, String>,
@@ -316,28 +318,33 @@ pub fn spawn_detail(net: &Net, seq: u64, appid: u64) {
 
 pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>, steam_path: std::path::PathBuf) {
     net.api(move |em| {
-        let result = crate::steam_local::add_game_via_paws(appid, &name).map(|msg| {
-            let msg = match &api_key {
-                Some(key) => match crate::tickets::fetch_and_install(appid, key) {
-                    Ok(t) => format!("{msg} {t}"),
-                    Err(e) => format!("{msg} (ticket not installed: {e})"),
-                },
-                None => msg,
-            };
-            // the hook itself watches config.yaml and restarts Steam the moment it changes
-            // (confirmed in its own source, config.cpp's triggerLoaderRestart) - restarting it
-            // again here raced that and showed up as Steam visibly bouncing twice. only step in
-            // when Steam isn't running at all, since nothing is watching the file in that case.
-            if crate::steam_local::is_steam_running() {
-                msg
-            } else {
-                match crate::steam_local::launch_steam(&steam_path) {
-                    Ok(_) => format!("{msg} Started Steam to apply it."),
-                    Err(e) => format!("{msg} (couldn't start Steam: {e})"),
-                }
+        let outcome = crate::steam_local::add_game_via_paws(appid, &name, api_key.as_deref());
+        let (result, downloads_remaining, key_invalid) = match outcome {
+            Ok(o) => {
+                let msg = match &api_key {
+                    Some(key) => match crate::tickets::fetch_and_install(appid, key) {
+                        Ok(t) => format!("{} {t}", o.message),
+                        Err(e) => format!("{} (ticket not installed: {e})", o.message),
+                    },
+                    None => o.message,
+                };
+                // the hook itself watches config.yaml and restarts Steam the moment it changes
+                // (confirmed in its own source, config.cpp's triggerLoaderRestart) - restarting it
+                // again here raced that and showed up as Steam visibly bouncing twice. only step in
+                // when Steam isn't running at all, since nothing is watching the file in that case.
+                let msg = if crate::steam_local::is_steam_running() {
+                    msg
+                } else {
+                    match crate::steam_local::launch_steam(&steam_path) {
+                        Ok(_) => format!("{msg} Started Steam to apply it."),
+                        Err(e) => format!("{msg} (couldn't start Steam: {e})"),
+                    }
+                };
+                (Ok(msg), o.downloads_remaining, o.key_invalid)
             }
-        });
-        em.emit(Event::PawsAddFinished { appid, result });
+            Err(e) => (Err(e), None, false),
+        };
+        em.emit(Event::PawsAddFinished { appid, result, downloads_remaining, key_invalid });
     });
 }
 

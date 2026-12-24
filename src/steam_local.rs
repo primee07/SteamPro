@@ -666,17 +666,20 @@ fn paws_command() -> Command {
     cmd
 }
 
-const STEAMDADDY_BASE: &str = "https://steamdaddy.duckdns.org";
-const STEAMDADDY_USER_AGENT: &str = "SteamDaddy-Plugin/4.0.8";
+/// Vesper's own proxy in front of SteamDaddy - the client never talks to or even knows the real
+/// upstream URL/token scheme. No API key needed, just a per-machine hwid the server rate-limits
+/// on and forwards as SteamDaddy's own token, so every machine keeps its own independent quota
+/// there instead of this app funneling every user through one shared, easily-exhausted token.
+const VESPER_SLS_LUA_ENDPOINT: &str = "https://vesperdownloader.online/api/app/sls-lua";
 
-/// `SD-<machine UUID>`, the exact token shape SteamDaddy's own client sends
-/// (`(Get-WmiObject -Class Win32_ComputerSystemProduct).UUID`, prefixed `SD-`) - computed once
-/// and cached, since the machine's UUID never changes mid-run and shelling to PowerShell for it
-/// on every add would be wasteful.
-fn steamdaddy_token() -> String {
+/// The motherboard UUID (`Win32_ComputerSystemProduct.UUID`) and nothing else - computed once and
+/// cached, since it never changes mid-run and shelling to PowerShell for it on every add would be
+/// wasteful. Sent to Vesper as plain text; the server only ever format-checks it as a UUID before
+/// using it, never executes or interprets it any other way.
+fn machine_hwid() -> String {
     use std::sync::OnceLock;
-    static TOKEN: OnceLock<String> = OnceLock::new();
-    TOKEN.get_or_init(|| format!("SD-{}", machine_uuid())).clone()
+    static HWID: OnceLock<String> = OnceLock::new();
+    HWID.get_or_init(machine_uuid).clone()
 }
 
 #[cfg(windows)]
@@ -697,33 +700,59 @@ fn machine_uuid() -> String {
     "unknown".to_string()
 }
 
-/// Fetches the game bundle (always a `.zip` of lua + manifests) from SteamDaddy
-/// (`steamdaddy.duckdns.org/api/download/<appid>`) - the one real source left after the other
-/// four mirrors turned out to be dead (three 404 on every appid, not just a missing title) or
-/// stub-only (one real depot key with no manifest to go with it, even for AAA releases).
-fn fetch_game_bundle(appid: u64) -> Result<(Vec<u8>, &'static str), String> {
-    let url = format!("{STEAMDADDY_BASE}/api/download/{appid}");
-    let token = steamdaddy_token();
-    let data = crate::http::get_with_headers(&url, STEAMDADDY_USER_AGENT, &[("X-Daddy-Token", &token)], 60, 64 * 1024 * 1024)
-        .map_err(|e| steamdaddy_error_message(&e))?;
+/// What `fetch_game_bundle` got back on top of the raw bundle bytes - the monthly download quota
+/// is enforced server-side (20/month per hwid, 100/month with a valid API key), and the server
+/// hands the remaining count and whether a supplied key turned out dead back as response headers.
+struct BundleFetch {
+    data: Vec<u8>,
+    ext: &'static str,
+    downloads_remaining: Option<u64>,
+    key_invalid: bool,
+}
+
+/// Fetches the game bundle (always a `.zip` of lua + manifests) through Vesper's own hidden proxy
+/// in front of SteamDaddy - the one real upstream source left after the other four mirrors turned
+/// out to be dead (three 404 on every appid, not just a missing title) or stub-only (one real
+/// depot key with no manifest to go with it, even for AAA releases). `api_key`, if given, raises
+/// the server's per-hwid monthly download limit from 20 to 100 - the key is only ever checked
+/// read-only here, never consumed, same as the separate ticket-budget check.
+fn fetch_game_bundle(appid: u64, api_key: Option<&str>) -> Result<BundleFetch, String> {
+    let key_part = match api_key {
+        Some(k) if !k.trim().is_empty() => format!(",\"apiKey\":\"{}\"", k.trim().replace('"', "")),
+        _ => String::new(),
+    };
+    let body = format!("{{\"appid\":\"{appid}\",\"hwid\":\"{}\"{key_part}}}", machine_hwid());
+    let (data, headers) = crate::http::post_capturing_headers(
+        VESPER_SLS_LUA_ENDPOINT,
+        "SteamBro/1.0.7",
+        &[],
+        body.as_bytes(),
+        60,
+        64 * 1024 * 1024,
+        &["X-Downloads-Remaining", "X-Key-Invalid"],
+    )
+    .map_err(|e| parse_error_json(&e).0)?;
     let offset = data
         .windows(4)
         .position(|w| w == b"PK\x03\x04")
-        .ok_or_else(|| "SteamDaddy's response didn't contain a zip payload".to_string())?;
-    Ok((data[offset..].to_vec(), "zip"))
+        .ok_or_else(|| "the response didn't contain a zip payload".to_string())?;
+    let downloads_remaining = headers.get("X-Downloads-Remaining").and_then(|v| v.parse::<u64>().ok());
+    let key_invalid = headers.get("X-Key-Invalid").map(|v| v == "1").unwrap_or(false);
+    Ok(BundleFetch { data: data[offset..].to_vec(), ext: "zip", downloads_remaining, key_invalid })
 }
 
-/// SteamDaddy's own error body is `{"success":false,"error":"<message>",...}` - surfaced through
-/// `http.rs` as `"HTTP <code>: <body>"`; pull the real message back out instead of showing the
-/// raw status+JSON to the user.
-fn steamdaddy_error_message(e: &str) -> String {
+/// The proxy's (and SteamDaddy's own) error body is `{"error":"<message>",...}`, sometimes with a
+/// `keyInvalid` flag alongside it - surfaced through `http.rs` as `"HTTP <code>: <body>"`; pull
+/// the real message (and that flag) back out instead of showing the raw status+JSON to the user.
+fn parse_error_json(e: &str) -> (String, bool) {
     if let Some(json_start) = e.find('{')
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&e[json_start..])
-        && let Some(msg) = v.get("error").and_then(|x| x.as_str())
     {
-        return msg.to_string();
+        let msg = v.get("error").and_then(|x| x.as_str()).map(str::to_string).unwrap_or_else(|| e.to_string());
+        let key_invalid = v.get("keyInvalid").and_then(|x| x.as_bool()).unwrap_or(false);
+        return (msg, key_invalid);
     }
-    e.to_string()
+    (e.to_string(), false)
 }
 
 /// Checks whether `appid` is currently added, straight from config.yaml when it can be found -
@@ -744,21 +773,37 @@ pub fn has_game_via_paws(appid: u64) -> bool {
     stdout.contains("would remove:")
 }
 
+/// Result of a successful add: the user-facing message, the remaining monthly download count the
+/// server reported (if it did), and whether a stored API key turned out dead so the caller can
+/// clear it. A failed add stays a plain `Err(String)` - the error text already says why.
+pub struct AddOutcome {
+    pub message: String,
+    pub downloads_remaining: Option<u64>,
+    pub key_invalid: bool,
+}
+
 /// Fetches the game's Lua/manifest bundle from SteamBro's mirror APIs and writes it straight into
 /// config.yaml natively (see `paws_config`) - no `paws` process spawn at all, for either a plain
 /// `.lua` or a `.zip` bundle (extracted with the vendored 7za, see `sevenzip`). Only falls back to
 /// the `paws` CLI if config.yaml can't be found at all, same as `has_game`/`remove_game`.
-pub fn add_game_via_paws(appid: u64, game_name: &str) -> Result<String, String> {
+pub fn add_game_via_paws(appid: u64, game_name: &str, api_key: Option<&str>) -> Result<AddOutcome, String> {
     let mut log = crate::applog::AddLog::new(appid);
-    let result = add_game_via_paws_logged(appid, game_name, &mut log);
+    let result = add_game_via_paws_logged(appid, game_name, api_key, &mut log);
     log.flush();
     result
 }
 
-fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog::AddLog) -> Result<String, String> {
+fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, log: &mut crate::applog::AddLog) -> Result<AddOutcome, String> {
     log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors"));
-    let (data, ext) = fetch_game_bundle(appid)?;
+    let bundle = fetch_game_bundle(appid, api_key)?;
+    let (data, ext) = (bundle.data, bundle.ext);
     log.step(format!("bundle fetched: {} byte(s), ext={ext}", data.len()));
+    if let Some(remaining) = bundle.downloads_remaining {
+        log.step(format!("downloads remaining this month: {remaining}"));
+    }
+    if bundle.key_invalid {
+        log.step("stored API key is expired/revoked - server fell back to the free quota");
+    }
     let steam_root = resolve_steam_path(None);
     let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
     if let Some(root) = steam_root {
@@ -767,10 +812,14 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog
         log.step("steam root not found/not a directory");
     }
 
+    let downloads_remaining = bundle.downloads_remaining;
+    let key_invalid = bundle.key_invalid;
+    let wrap = move |message: String| AddOutcome { message, downloads_remaining, key_invalid };
+
     if crate::paws_config::find_config_path().is_some() {
         if ext == "lua" {
             let text = String::from_utf8(data).map_err(|_| "bundle isn't valid utf-8 lua text".to_string())?;
-            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root, log);
+            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root, log).map(wrap);
         }
         let work = std::env::temp_dir().join(format!("steambro_bundle_{appid}"));
         let _ = fs::remove_dir_all(&work);
@@ -794,7 +843,7 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog
                 lua_text.push_str(&text);
             }
         }
-        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root, log);
+        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root, log).map(wrap);
         let _ = fs::remove_dir_all(&work);
         return result;
     }
@@ -839,13 +888,13 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog
         }
         let added = res.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
         let applied = res.get("applied").and_then(|v| v.as_u64()).unwrap_or(0);
-        return Ok(if added > 0 {
+        return Ok(wrap(if added > 0 {
             format!("Added via paws ({added} entries).")
         } else if applied > 0 {
             format!("Updated via paws ({applied} changes).")
         } else {
             "Already added in paws.".to_string()
-        });
+        }));
     }
 
     if !output.status.success() {
@@ -857,7 +906,7 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, log: &mut crate::applog
         });
     }
 
-    Ok("Added via paws.".to_string())
+    Ok(wrap("Added via paws.".to_string()))
 }
 
 /// Removes a game straight from config.yaml when it's found there, falling back to the `paws`
