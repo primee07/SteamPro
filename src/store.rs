@@ -62,6 +62,11 @@ pub struct State {
     pub recent: Vec<SavedGame>,
     #[serde(default)]
     pub performance: PerfMode,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// SteamID64 of the local Steam account selected in the profile switcher.
+    #[serde(default)]
+    pub active_steamid: Option<String>,
 }
 
 const STATE_FILE: &str = "state.json";

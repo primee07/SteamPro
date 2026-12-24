@@ -25,6 +25,10 @@ fn save_to_cache(url: &str, bytes: &[u8]) {
 /// Loads one image at (at most) `key.max_w` pixels wide. Cached bytes that
 /// fail to decode are discarded and fetched once more.
 pub fn load_image(key: &ImageKey) -> Result<ImageData, String> {
+    if let Some(path) = key.url.strip_prefix("local:") {
+        let bytes = std::fs::read(path).map_err(|e| format!("local image: {e}"))?;
+        return decode_and_resize(&bytes, key.max_w);
+    }
     let path = disk_path(&key.url);
     if let Ok(bytes) = std::fs::read(&path)
         && !bytes.is_empty()

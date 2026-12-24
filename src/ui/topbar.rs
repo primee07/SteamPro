@@ -1,8 +1,11 @@
 
+use rust_glass::Painter;
 use rust_glass::context::Cursor;
+use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 
-use crate::app::{APP_VERSION, SteamBro, View};
+use crate::app::{APP_VERSION, Img, SteamBro, View};
+use crate::net;
 use crate::store;
 use crate::theme;
 use crate::ui::widgets::{self, BtnVariant};
@@ -70,7 +73,7 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
     }
     if brand_resp.clicked() {
         app.menu_open = !app.menu_open;
-        app.folders_submenu = false;
+        app.profile_menu_open = false;
         if app.menu_open {
             app.refresh_steam_status();
         }
@@ -197,47 +200,105 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
         std::process::exit(0);
     }
 
-    let min_r = rect(close_r.min.x - 6.0 - 30.0, cy - 15.0, 30.0, 30.0);
-    if widgets::glass_button(
-        &mut ui,
-        "top-min",
-        min_r,
-        "",
-        Some(Icon::Minus),
-        BtnVariant::UtilIcon,
-        15.0,
-        true,
-    )
-    .on_hover_text(&mut ui, "Minimize")
-    .clicked()
-    {
-        app.minimize_window();
+    // Steam profile chip (avatar + persona name) with account switcher.
+    let active = app.active_account().cloned();
+    let profile_name = active
+        .as_ref()
+        .map(|a| a.display_name().to_string())
+        .unwrap_or_else(|| "Not signed in".to_string());
+    let avatar_img = active
+        .as_ref()
+        .and_then(|a| app.avatar_img_for(&a.steamid64));
+
+    let chip_right = close_r.min.x - 10.0;
+    let chip_left_limit = sbtn_r.max.x + 12.0;
+    let max_chip_w = (chip_right - chip_left_limit).max(0.0);
+    let max_name_w = (max_chip_w - 61.0).max(0.0);
+    let name_txt = if max_name_w >= 18.0 {
+        widgets::truncate(&mut ui.ctx, &profile_name, 12.0, Weight::Semibold, max_name_w)
+    } else {
+        String::new()
+    };
+    let name_l = ui.layout_text(&name_txt, &TextStyle::new(12.0).weight(Weight::Semibold));
+    let chip_w = (61.0 + name_l.size.x).min(max_chip_w.max(44.0));
+    let chip_r = rect(chip_right - chip_w, cy - 16.0, chip_w, 32.0);
+    app.profile_chip_rect = Some(chip_r);
+
+    let pid = ui.make_id("top-profile");
+    let presp = ui
+        .interact(pid, chip_r, Sense::Click)
+        .on_hover_text(&mut ui, "Steam Profile");
+    if presp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
     }
-
-    ui.painter().fill(
-        rect(min_r.min.x - 8.0, cy - 8.0, 1.0, 16.0),
-        0.0,
-        Color::rgba(0.72, 0.86, 1.0, 0.12),
+    let phov = ui.ctx.animate(
+        pid.with("h"),
+        if presp.hovered || app.profile_menu_open { 1.0 } else { 0.0 },
+        Tuning::SMOOTH,
     );
-
-    let folder_r = rect(min_r.min.x - 16.0 - 30.0, cy - 15.0, 30.0, 30.0);
-    if widgets::glass_button(
-        &mut ui,
-        "top-folder",
-        folder_r,
-        "",
-        Some(Icon::Folder),
-        BtnVariant::UtilIcon,
-        15.0,
-        true,
-    )
-    .on_hover_text(&mut ui, "Open Steam Lua Folder")
-    .clicked()
     {
-        app.open_lua_folder(&mut ui.ctx);
+        let mut mat = theme::CONTROL;
+        mat.shadow = 0.18;
+        mat.tint = Some(Color::rgba(0.055, 0.071, 0.114, 0.70));
+        let _ = ui.glass(pid.with("g"), chip_r, Corner::Capsule, mat, false);
+    }
+    {
+        let mut p = ui.painter();
+        p.gradient(
+            chip_r,
+            Corner::Capsule,
+            Color::rgba(0.071, 0.086, 0.133, 0.72).lerp(Color::rgba(0.110, 0.118, 0.196, 0.90), phov),
+            Color::rgba(0.047, 0.059, 0.094, 0.78).lerp(Color::rgba(0.078, 0.086, 0.149, 0.92), phov),
+            vec2(1.0, 1.0),
+        );
+        p.stroke(
+            chip_r.shrink(0.5),
+            Corner::Capsule,
+            1.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.14).lerp(theme::ACCENT.alpha(0.70), phov),
+        );
+        let av_r = rect(chip_r.min.x + 4.0, cy - 13.0, 26.0, 26.0);
+        paint_avatar(&mut p, av_r, avatar_img);
+        if !name_txt.is_empty() {
+            let name_color = if active.is_some() {
+                theme::TEXT_SOFT.lerp(theme::TEXT, phov)
+            } else {
+                theme::TEXT_DIM
+            };
+            p.text(
+                vec2(av_r.max.x + 8.0, cy - name_l.size.y * 0.5),
+                &name_l,
+                name_color,
+            );
+        }
+        p.icon(
+            vec2(chip_r.max.x - 13.0, cy),
+            11.0,
+            if app.profile_menu_open { Icon::ChevronUp } else { Icon::ChevronDown },
+            theme::TEXT_DIM.lerp(theme::ACCENT_BRIGHT, phov),
+        );
+    }
+    if presp.clicked() {
+        app.profile_menu_open = !app.profile_menu_open;
+        app.menu_open = false;
     }
 
     let _ = x;
+}
+
+fn paint_avatar(p: &mut Painter, r: Rect, img: Option<Img>) {
+    let mask = p.add_mask(r, Corner::Capsule, false, Feather::default());
+    p.with_mask(mask, |p| match img {
+        Some(i) if i.w > 0 && i.h > 0 => {
+            let uv = theme::cover_uv_px(i.w, i.h, r.width(), r.height());
+            p.image(r, Corner::Capsule, i.id, uv, Color::WHITE);
+        }
+        _ => {
+            p.gradient(r, Corner::Capsule, theme::ACCENT, theme::ACCENT_DEEP, vec2(0.2, 1.0));
+            p.icon(r.center(), r.width() * 0.58, Icon::User, Color::white(0.92));
+        }
+    });
+    p.stroke(r.shrink(0.5), Corner::Capsule, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.22));
 }
 
 pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
@@ -256,7 +317,7 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     let menu_x = 18.0;
     let menu_y = TOPBAR_H + 4.0 + (1.0 - pop) * 6.0;
     let menu_w = 220.0;
-    let menu_h = 258.0;
+    let menu_h = 222.0;
     let menu_r = rect(menu_x, menu_y, menu_w, menu_h);
 
     let _ = ui.glass(Id::new("bm-glass"), menu_r, Corner::Radius(12.0), theme::PANEL, true);
@@ -279,43 +340,50 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
 
     let mut y = menu_y + 8.0;
 
-    if menu_row(&mut ui, "bm-profile", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), "Manage Profile", Some(Icon::User), false) {
-        app.profile_open = true;
+    if menu_row(
+        &mut ui,
+        "bm-cracksteam",
+        rect(menu_x + 6.0, y, menu_w - 12.0, 34.0),
+        "Apply CrackSteam",
+        Some(Icon::Flash),
+        false,
+    ) {
+        app.cracksteam_open = true;
+        app.profile_menu_open = false;
         close = true;
     }
     y += 38.0;
 
     ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
-    y += 9.0;
+    y += 10.0;
 
     let steam_label = if app.steam_running { "Restart Steam" } else { "Launch Steam" };
-    if menu_row(&mut ui, "bm-steam", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), steam_label, Some(Icon::Play), false) {
+    if menu_row(
+        &mut ui,
+        "bm-steam",
+        rect(menu_x + 6.0, y, menu_w - 12.0, 34.0),
+        steam_label,
+        Some(Icon::Play),
+        false,
+    ) {
         app.toggle_steam(&mut ui.ctx);
         close = true;
     }
-    y += 36.0;
-
-    if menu_row(&mut ui, "bm-folders", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), "Steam Folders", Some(Icon::Folder), true) {
-        app.folders_submenu = !app.folders_submenu;
-    }
-    let folders_y = y;
     y += 38.0;
-
-    ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
-    y += 9.0;
-
-    if menu_row(&mut ui, "bm-home", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), "Discover Home", Some(Icon::Grid), false) {
-        app.return_home();
-        close = true;
-    }
-    y += 36.0;
 
     let perf_label = match app.state.performance {
         store::PerfMode::Auto => "Performance: Auto",
         store::PerfMode::On => "Performance: Low power",
         store::PerfMode::Off => "Performance: Full",
     };
-    if menu_row(&mut ui, "bm-perf", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), perf_label, Some(Icon::Sliders), false) {
+    if menu_row(
+        &mut ui,
+        "bm-perf",
+        rect(menu_x + 6.0, y, menu_w - 12.0, 34.0),
+        perf_label,
+        Some(Icon::Sliders),
+        false,
+    ) {
         app.state.performance = match app.state.performance {
             store::PerfMode::Auto => store::PerfMode::On,
             store::PerfMode::On => store::PerfMode::Off,
@@ -325,67 +393,28 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     }
     y += 38.0;
 
+    if menu_row(
+        &mut ui,
+        "bm-settings",
+        rect(menu_x + 6.0, y, menu_w - 12.0, 34.0),
+        "Settings",
+        Some(Icon::Gear),
+        false,
+    ) {
+        app.open_settings();
+        close = true;
+    }
+    y += 38.0;
+
     ui.painter().fill(rect(menu_x + 12.0, y + 3.0, menu_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
-    y += 9.0;
+    y += 10.0;
 
     if menu_row_danger(&mut ui, "bm-exit", rect(menu_x + 6.0, y, menu_w - 12.0, 34.0), "Exit SteamBro") {
         std::process::exit(0);
     }
 
-    if app.folders_submenu {
-        let sub_x = menu_r.max.x + 8.0;
-        let sub_y = folders_y - 4.0;
-        let sub_w = 216.0;
-        let sub_h = 200.0;
-        let sub_r = rect(sub_x, sub_y, sub_w, sub_h);
-        let _ = ui.glass(Id::new("bm-sub-glass"), sub_r, Corner::Radius(12.0), theme::PANEL, true);
-        let _ = ui.interact(ui.make_id("bm-sub-block"), sub_r, Sense::Hover);
-        {
-            let mut p = ui.painter();
-            p.fill(
-                sub_r,
-                Corner::Radius(12.0),
-                Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80),
-            );
-            p.stroke(
-                sub_r.shrink(0.5),
-                Corner::Radius(12.0),
-                1.0,
-                Color::rgba(1.0, 1.0, 1.0, 0.14),
-            );
-        }
-        let mut sy = sub_y + 8.0;
-        if menu_row(&mut ui, "sf-switch", rect(sub_x + 6.0, sy, sub_w - 12.0, 34.0), "Switch Steam Location", Some(Icon::Sliders), false) {
-            app.switch_steam_location(&mut ui.ctx);
-            close = true;
-        }
-        sy += 38.0;
-        ui.painter().fill(rect(sub_x + 12.0, sy + 2.0, sub_w - 24.0, 1.0), 0.0, theme::HAIRLINE);
-        sy += 8.0;
-        if menu_row(&mut ui, "sf-root", rect(sub_x + 6.0, sy, sub_w - 12.0, 34.0), "Steam Folder", Some(Icon::Folder), false) {
-            app.open_steam_root(&mut ui.ctx);
-            close = true;
-        }
-        sy += 34.0;
-        if menu_row(&mut ui, "sf-apps", rect(sub_x + 6.0, sy, sub_w - 12.0, 34.0), "Steam Apps", Some(Icon::Folder), false) {
-            app.open_steamapps_folder(&mut ui.ctx);
-            close = true;
-        }
-        sy += 34.0;
-        if menu_row(&mut ui, "sf-lua", rect(sub_x + 6.0, sy, sub_w - 12.0, 34.0), "Lua Folder", Some(Icon::Folder), false) {
-            app.open_lua_folder(&mut ui.ctx);
-            close = true;
-        }
-        sy += 34.0;
-        if menu_row(&mut ui, "sf-man", rect(sub_x + 6.0, sy, sub_w - 12.0, 34.0), "Manifest Folder", Some(Icon::Folder), false) {
-            app.open_manifest_folder(&mut ui.ctx);
-            close = true;
-        }
-    }
-
     if close {
         app.menu_open = false;
-        app.folders_submenu = false;
     }
 }
 
@@ -442,36 +471,290 @@ fn menu_row_danger(ui: &mut Ui, id_salt: impl std::hash::Hash, r: Rect, label: &
     resp.clicked()
 }
 
-pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
-    if !app.profile_open {
+pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
+    if !app.profile_menu_open {
         return;
     }
     let screen = ctx.screen;
-    let layer = ctx.layer(Id::new("profile-modal-layer"), Order::Modal);
-    let mut ui = Ui::new(ctx, layer, Id::new("profile-modal-ui"), screen);
+    let layer = ctx.layer(Id::new("profile-menu-layer"), Order::Popup);
+    let mut ui = Ui::new(ctx, layer, Id::new("profile-menu-ui"), screen);
     ui.spacing = 0.0;
 
-    let scrim = ui.interact(ui.make_id("pm-scrim"), screen, Sense::Click);
-    let pop = ui.ctx.animate_bool(Id::new("pm-pop"), true, Tuning::SMOOTH);
-    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
+    let scrim = ui.interact(ui.make_id("pfm-scrim"), screen, Sense::Click);
     let mut close = scrim.clicked();
+    let pop = ui.ctx.animate_bool(Id::new("pfm-pop"), true, Tuning::SMOOTH);
+
+    let accounts = app.local_accounts.clone();
+    let active_id = app.active_steamid.clone();
+
+    let anchor = app.profile_chip_rect.unwrap_or_else(|| {
+        rect(screen.max.x - 72.0, 12.0, 44.0, 32.0)
+    });
+    let panel_w = 272.0;
+    let panel_x = (anchor.max.x - panel_w)
+        .clamp(8.0, (screen.max.x - panel_w - 8.0).max(8.0));
+    let panel_y = TOPBAR_H + 6.0 + (1.0 - pop) * 6.0;
+    let header_h = 46.0;
+    let footer_h = 46.0;
+    let max_panel_h = (screen.max.y - panel_y - 12.0).max(140.0);
+    let list_h = (accounts.len().max(1) as f32 * 50.0)
+        .clamp(52.0, 260.0)
+        .min((max_panel_h - header_h - footer_h - 12.0).max(48.0));
+    let panel_h = header_h + list_h + footer_h + 14.0;
+    let panel_r = rect(panel_x, panel_y, panel_w, panel_h);
+
+    let _ = ui.glass(Id::new("pfm-glass"), panel_r, Corner::Radius(12.0), theme::PANEL, true);
+    let _ = ui.interact(ui.make_id("pfm-block"), panel_r, Sense::Hover);
+    {
+        let title_l = ui.layout_text("Steam Accounts", &TextStyle::new(12.5).weight(Weight::Bold));
+        let count_l = ui.layout_text(
+            &format!("{} local", accounts.len()),
+            &TextStyle::new(9.5).weight(Weight::Bold),
+        );
+        let mut p = ui.painter();
+        p.opacity = pop;
+        p.fill(
+            panel_r,
+            Corner::Radius(12.0),
+            Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80),
+        );
+        p.stroke(
+            panel_r.shrink(0.5),
+            Corner::Radius(12.0),
+            1.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.14),
+        );
+        let tx = panel_r.min.x + 14.0;
+        let cy = panel_r.min.y + header_h * 0.5 + 2.0;
+        p.icon(vec2(tx + 7.0, cy), 14.0, Icon::User, theme::ACCENT_BRIGHT);
+        p.text(vec2(tx + 22.0, cy - title_l.size.y * 0.5), &title_l, theme::TEXT);
+        if !accounts.is_empty() {
+            widgets::paint_pill(
+                &mut p,
+                panel_r.max.x - 12.0 - count_l.size.x - 14.0,
+                cy - 9.0,
+                18.0,
+                &count_l,
+                7.0,
+                Corner::Radius(5.0),
+                theme::ACCENT.alpha(0.15),
+                theme::ACCENT.alpha(0.28),
+                theme::ACCENT_BRIGHT,
+            );
+        }
+        p.fill(
+            rect(panel_r.min.x + 12.0, panel_r.min.y + header_h - 4.0, panel_w - 24.0, 1.0),
+            0.0,
+            theme::HAIRLINE,
+        );
+    }
+
+    let list_r = rect(
+        panel_r.min.x + 4.0,
+        panel_r.min.y + header_h,
+        panel_w - 8.0,
+        list_h,
+    );
+    if accounts.is_empty() {
+        let t1 = ui.layout_text(
+            "No local Steam accounts found",
+            &TextStyle::new(12.0).weight(Weight::Semibold),
+        );
+        let t2 = ui.layout_text(
+            "Sign in to Steam once, then hit Refresh below.",
+            &TextStyle::new(10.5),
+        );
+        let mut p = ui.painter();
+        p.opacity = pop;
+        let cx = list_r.center().x;
+        let cy = list_r.center().y;
+        p.text(vec2(cx - t1.size.x * 0.5, cy - t1.size.y - 2.0), &t1, theme::TEXT_SOFT);
+        p.text(vec2(cx - t2.size.x * 0.5, cy + 4.0), &t2, theme::TEXT_DIM);
+    } else {
+        ui.in_rect(Id::new("pfm-list"), list_r, |ui| {
+            ScrollArea::new()
+                .id("profile-accounts-scroll")
+                .bar_inset(2.0)
+                .show(ui, |ui| {
+                    ui.spacing = 0.0;
+                    let row_w = ui.available_width();
+                    for (idx, acc) in accounts.iter().enumerate() {
+                        let row = ui.allocate(vec2(row_w, 46.0));
+                        let r = rect(row.min.x + 2.0, row.min.y + 2.0, row_w - 8.0, 42.0);
+                        let id = ui.make_id(("pfm-acc", idx));
+                        let resp = ui.interact(id, r, Sense::Click);
+                        if resp.hovered {
+                            ui.ctx.cursor = Cursor::Pointer;
+                        }
+                        let hov = ui.ctx.animate(
+                            id.with("h"),
+                            if resp.hovered { 1.0 } else { 0.0 },
+                            Tuning::SMOOTH,
+                        );
+                        let is_active = active_id.as_deref() == Some(acc.steamid64.as_str());
+                        let avatar = app.avatar_img_for(&acc.steamid64);
+                        let name_txt = widgets::truncate(
+                            &mut ui.ctx,
+                            acc.display_name(),
+                            12.0,
+                            Weight::Semibold,
+                            (r.width() - 92.0).max(24.0),
+                        );
+                        let sub_txt = if acc.account_name.trim().is_empty()
+                            || acc.account_name.trim().eq_ignore_ascii_case(acc.display_name())
+                        {
+                            acc.steamid64.clone()
+                        } else {
+                            format!("{}  ·  {}", acc.account_name.trim(), acc.steamid64)
+                        };
+                        let sub_txt = widgets::truncate(
+                            &mut ui.ctx,
+                            &sub_txt,
+                            10.0,
+                            Weight::Regular,
+                            (r.width() - 92.0).max(24.0),
+                        );
+                        let name_l = ui.layout_text(&name_txt, &TextStyle::new(12.0).weight(Weight::Semibold));
+                        let sub_l = ui.layout_text(&sub_txt, &TextStyle::new(10.0));
+                        {
+                            let mut p = ui.painter();
+                            p.opacity = pop;
+                            if is_active {
+                                p.fill(r, Corner::Radius(9.0), theme::ACCENT.alpha(0.12 + 0.06 * hov));
+                                p.stroke(
+                                    r.shrink(0.5),
+                                    Corner::Radius(9.0),
+                                    1.0,
+                                    theme::ACCENT.alpha(0.30 + 0.20 * hov),
+                                );
+                            } else if hov > 0.01 {
+                                p.fill(r, Corner::Radius(9.0), theme::ACCENT.alpha(0.12 * hov));
+                                p.stroke(
+                                    r.shrink(0.5),
+                                    Corner::Radius(9.0),
+                                    1.0,
+                                    theme::ACCENT.alpha(0.26 * hov),
+                                );
+                            }
+                            let av_r = rect(r.min.x + 7.0, r.center().y - 14.0, 28.0, 28.0);
+                            paint_avatar(&mut p, av_r, avatar);
+                            let tx = av_r.max.x + 9.0;
+                            p.text(
+                                vec2(tx, r.center().y - 13.0),
+                                &name_l,
+                                if is_active {
+                                    theme::TEXT
+                                } else {
+                                    theme::TEXT_SOFT.lerp(theme::TEXT, hov)
+                                },
+                            );
+                            p.text(vec2(tx, r.center().y + 2.0), &sub_l, theme::TEXT_DIM);
+                            if is_active {
+                                p.icon(
+                                    vec2(r.max.x - 16.0, r.center().y),
+                                    12.0,
+                                    Icon::Check,
+                                    theme::ACCENT_BRIGHT,
+                                );
+                            } else {
+                                p.icon(
+                                    vec2(r.max.x - 16.0, r.center().y),
+                                    12.0,
+                                    Icon::ChevronsUpDown,
+                                    theme::TEXT_FAINT.lerp(theme::ACCENT_BRIGHT, hov),
+                                );
+                            }
+                        }
+                        if resp.clicked() {
+                            if is_active {
+                                app.profile_menu_open = false;
+                                close = true;
+                            } else {
+                                app.set_active_account(acc.steamid64.clone(), ui.ctx);
+                                close = true;
+                            }
+                        }
+                    }
+                });
+        });
+    }
+
+    let foot_y = panel_r.max.y - footer_h - 4.0;
+    let btn_w = (panel_w - 24.0 - 8.0) * 0.5;
+    let refresh_r = rect(panel_r.min.x + 12.0, foot_y + 4.0, btn_w, 32.0);
+    let profile_r = rect(refresh_r.max.x + 8.0, foot_y + 4.0, btn_w, 32.0);
+    if widgets::glass_button(
+        &mut ui,
+        "pfm-refresh",
+        refresh_r,
+        "Refresh",
+        None,
+        BtnVariant::Ghost,
+        8.0,
+        true,
+    )
+    .clicked()
+    {
+        app.refresh_accounts(&mut ui.ctx);
+    }
+    let has_active = app.active_steamid.is_some();
+    if widgets::glass_button(
+        &mut ui,
+        "pfm-view",
+        profile_r,
+        "View Profile",
+        None,
+        BtnVariant::Ghost,
+        8.0,
+        has_active,
+    )
+    .clicked()
+    {
+        app.open_active_profile(&mut ui.ctx);
+        close = true;
+    }
+
+    if close {
+        app.profile_menu_open = false;
+    }
+}
+
+pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
+    if !app.cracksteam_open {
+        return;
+    }
+    let screen = ctx.screen;
+    let layer = ctx.layer(Id::new("cracksteam-modal-layer"), Order::Modal);
+    let mut ui = Ui::new(ctx, layer, Id::new("cracksteam-modal-ui"), screen);
+    ui.spacing = 0.0;
+
+    let scrim = ui.interact(ui.make_id("csm-scrim"), screen, Sense::Click);
+    let pop = ui.ctx.animate_bool(Id::new("csm-pop"), true, Tuning::SMOOTH);
+    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
+    let mut close = scrim.clicked() && !app.cracksteam_busy;
 
     let card_r = {
         let base = Rect::from_center_size(screen.center(), vec2(440.0, 224.0));
         Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
     };
-    let _ = ui.glass(Id::new("pm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
-    let _ = ui.interact(ui.make_id("pm-block"), card_r, Sense::Hover);
+    let _ = ui.glass(Id::new("csm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
+    let _ = ui.interact(ui.make_id("csm-block"), card_r, Sense::Hover);
 
-    let title_l = ui.layout_text("Manage Profile", &TextStyle::new(14.0).weight(Weight::Bold));
-    let badge_l = ui.layout_text("PROFILE", &TextStyle::new(9.5).weight(Weight::Bold));
-    let msg_style = TextStyle::new(12.5).wrap(card_r.width() - 64.0);
-    let msg = format!(
-        "Profile management tools are coming in a future SteamBro update.\n\nActive Steam path:\n{}",
-        app.steam_path().display()
-    );
-    let msg_l = ui.layout_text(&msg, &msg_style);
+    let done = app.cracksteam_result.is_some();
+    let failed = matches!(app.cracksteam_result, Some(Err(_)));
+    let title_l = ui.layout_text("Apply CrackSteam", &TextStyle::new(14.0).weight(Weight::Bold));
+    let badge_text = if failed { "FAILED" } else if done { "DONE" } else if app.cracksteam_busy { "WORKING" } else { "READY" };
+    let badge_l = ui.layout_text(badge_text, &TextStyle::new(9.0).weight(Weight::Bold));
+    let head_text = if failed { "Something went wrong" } else if done { "CrackSteam is now finally added" } else { "Replace the Steam loader" };
+    let head_l = ui.layout_text(head_text, &TextStyle::new(17.0).weight(Weight::Bold).wrap(card_r.width() - 86.0));
+    let body_text = if app.cracksteam_busy || done {
+        app.cracksteam_label.clone()
+    } else {
+        "Stops Steam, removes every old loader file (OpenSteamTool.dll, xinput1_4.dll, version.dll.disabled, dwmapi.dll, version.lib, dwmapi.lib), downloads the current CrackSteam build and starts Steam back up.".to_string()
+    };
+    let msg_l = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap(card_r.width() - 80.0));
 
+    let badge_color = if failed { theme::DANGER } else { theme::ACCENT_BRIGHT };
     {
         let mut p = ui.painter();
         p.opacity = pop;
@@ -495,9 +778,9 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
             &badge_l,
             6.0,
             Corner::Radius(4.0),
-            theme::ACCENT.alpha(0.15),
-            theme::ACCENT.alpha(0.30),
-            theme::ACCENT,
+            badge_color.alpha(0.15),
+            badge_color.alpha(0.30),
+            badge_color,
         );
 
         p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
@@ -505,20 +788,130 @@ pub fn profile_modal(app: &mut SteamBro, ctx: &mut Context) {
         let box_r = rect(card_r.min.x + 20.0, card_r.min.y + 62.0, card_r.width() - 40.0, 102.0);
         p.fill(box_r, Corner::Radius(9.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80));
         p.stroke(box_r.shrink(0.5), Corner::Radius(9.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
-        p.text(vec2(box_r.min.x + 14.0, box_r.min.y + 14.0), &msg_l, theme::TEXT_DIM);
+        p.icon(vec2(box_r.min.x + 22.0, box_r.min.y + 24.0), 22.0, Icon::Flash, badge_color);
+        let tx = box_r.min.x + 46.0;
+        p.text(vec2(tx, box_r.min.y + 14.0), &head_l, if failed { theme::DANGER } else { theme::ACCENT_BRIGHT });
+        p.text(vec2(tx, box_r.min.y + 14.0 + head_l.size.y + 8.0), &msg_l, theme::TEXT_DIM);
+
+        if app.cracksteam_busy || done {
+            let bar_r = rect(box_r.min.x + 20.0, box_r.max.y - 16.0, box_r.width() - 40.0, 6.0);
+            let total = net::CRACKSTEAM_TOTAL_STEPS as f32;
+            let frac = (app.cracksteam_step as f32 / total).clamp(0.0, 1.0);
+            p.fill(bar_r, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.08));
+            if frac > 0.0 {
+                let fill_r = rect(bar_r.min.x, bar_r.min.y, bar_r.width() * frac, bar_r.height());
+                p.fill(fill_r, Corner::Capsule, if failed { theme::DANGER } else { badge_color });
+            }
+        }
     }
 
     let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
-    if widgets::glass_button(&mut ui, "pm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
-        close = true;
-    }
-    let ok_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
-    if widgets::glass_button(&mut ui, "pm-ok", ok_r, "Close", None, BtnVariant::Primary, 8.0, true).clicked() {
+    if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() && !app.cracksteam_busy {
         close = true;
     }
 
+    if !app.cracksteam_busy && !done {
+        let cancel_r = rect(card_r.max.x - 20.0 - 82.0 - 8.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-cancel", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {
+            close = true;
+        }
+        let start_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-start", start_r, "Start", Some(Icon::Flash), BtnVariant::Primary, 8.0, true).clicked() {
+            app.start_cracksteam_install();
+        }
+    } else if done {
+        let ok_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+        if widgets::glass_button(&mut ui, "csm-ok", ok_r, "Close", None, BtnVariant::Primary, 8.0, true).clicked() {
+            close = true;
+        }
+    }
+
     if close {
-        app.profile_open = false;
+        app.cracksteam_open = false;
+        app.cracksteam_result = None;
+    }
+}
+
+pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
+    if !app.api_key_open {
+        return;
+    }
+    let screen = ctx.screen;
+    let layer = ctx.layer(Id::new("apikey-modal-layer"), Order::Modal);
+    let mut ui = Ui::new(ctx, layer, Id::new("apikey-modal-ui"), screen);
+    ui.spacing = 0.0;
+
+    let scrim = ui.interact(ui.make_id("akm-scrim"), screen, Sense::Click);
+    let pop = ui.ctx.animate_bool(Id::new("akm-pop"), true, Tuning::SMOOTH);
+    ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
+    let mut close = scrim.clicked();
+
+    let card_r = {
+        let base = Rect::from_center_size(screen.center(), vec2(440.0, 236.0));
+        Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
+    };
+    let _ = ui.glass(Id::new("akm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
+    let _ = ui.interact(ui.make_id("akm-block"), card_r, Sense::Hover);
+
+    let title_l = ui.layout_text("Add API Key", &TextStyle::new(14.0).weight(Weight::Bold));
+    let msg_style = TextStyle::new(12.0).wrap(card_r.width() - 64.0);
+    let msg_l = ui.layout_text(
+        "Paste the API key Vesper gave you. It unlocks downloading tickets for games that need to run on real online servers.",
+        &msg_style,
+    );
+
+    {
+        let mut p = ui.painter();
+        p.opacity = pop;
+        p.gradient(
+            card_r,
+            Corner::Radius(13.0),
+            Color::rgba(16.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, 0.68),
+            Color::rgba(8.0 / 255.0, 9.0 / 255.0, 13.0 / 255.0, 0.74),
+            vec2(0.0, 1.0),
+        );
+        p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+
+        let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
+        widgets::paint_logo(&mut p, logo_r);
+        p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT);
+
+        p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
+        p.text(vec2(card_r.min.x + 20.0, card_r.min.y + 62.0), &msg_l, theme::TEXT_DIM);
+    }
+
+    let input_r = rect(card_r.min.x + 20.0, card_r.min.y + 118.0, card_r.width() - 40.0, 34.0);
+    let _ = ui.in_rect("akm-input-edit", input_r, |ui| {
+        ui.add(
+            TextEdit::new(&mut app.api_key_input)
+                .hint("vsp_user_...")
+                .width(input_r.width()),
+        )
+    });
+
+    let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
+    if widgets::glass_button(&mut ui, "akm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
+        close = true;
+    }
+    let save_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+    let cancel_r = rect(save_r.min.x - 8.0 - 82.0, save_r.min.y, 82.0, 34.0);
+    if widgets::glass_button(&mut ui, "akm-cancel", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {
+        close = true;
+    }
+    if widgets::glass_button(&mut ui, "akm-save", save_r, "Save", Some(Icon::Check), BtnVariant::Primary, 8.0, true).clicked() {
+        app.save_api_key(ui.ctx);
+        return;
+    }
+    if app.state.api_key.is_some() {
+        let rm_r = rect(card_r.min.x + 20.0, cancel_r.min.y, 110.0, 34.0);
+        if widgets::glass_button(&mut ui, "akm-remove", rm_r, "Remove Key", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, true).clicked() {
+            app.remove_api_key(ui.ctx);
+            return;
+        }
+    }
+
+    if close {
+        app.api_key_open = false;
     }
 }
 

@@ -9,9 +9,9 @@ pub const GRAPHITE_1: Color = Color::hex(0x1A1D24);
 pub const GRAPHITE_2: Color = Color::hex(0x1C1F26);
 pub const GRAPHITE_3: Color = Color::hex(0x262A33);
 
-pub const ACCENT: Color = Color::hex(0xC9A24B);
-pub const ACCENT_BRIGHT: Color = Color::hex(0xE3BD6E);
-pub const ACCENT_DEEP: Color = Color::hex(0x9C7A33);
+pub const ACCENT: Color = Color::hex(0x8B6FD9);
+pub const ACCENT_BRIGHT: Color = Color::hex(0xAD96E8);
+pub const ACCENT_DEEP: Color = Color::hex(0x5F4A9E);
 
 pub const TEXT: Color = Color::hex(0xEDEFF3);
 pub const TEXT_WHITE: Color = Color::hex(0xFFFFFF);

@@ -77,9 +77,24 @@ pub struct SteamBro {
     pub view: View,
 
     pub menu_open: bool,
-    pub folders_submenu: bool,
-    pub profile_open: bool,
+    pub profile_menu_open: bool,
+    pub profile_chip_rect: Option<Rect>,
+    pub cracksteam_open: bool,
+    pub cracksteam_busy: bool,
+    pub cracksteam_step: u8,
+    pub cracksteam_label: String,
+    pub cracksteam_result: Option<Result<String, String>>,
+    pub api_key_open: bool,
+    pub api_key_input: String,
+    pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
+    pub settings_open: bool,
+    pub settings_fields: HashMap<String, String>,
     pub steam_running: bool,
+    pub active_steamid: Option<String>,
+    pub local_accounts: Vec<steam_local::LocalAccount>,
+    pub local_avatar_urls: HashMap<String, String>,
+    pub profile_avatar_urls: HashMap<String, Option<String>>,
+    pub profile_avatar_pending: HashSet<String>,
 
     pub spotlight_items: Vec<SpotlightItem>,
     pub spotlight_index: usize,
@@ -125,14 +140,39 @@ pub struct SteamBro {
 impl SteamBro {
     pub fn new() -> Self {
         let state = store::State::load();
+        let steam_root = steam_local::resolve_steam_path(state.steam_path.as_deref());
+        let local_accounts = steam_local::load_local_accounts(&steam_root);
+        let local_avatar_urls = steam_local::local_avatar_urls(&steam_root, &local_accounts);
+        let active_steamid = state
+            .active_steamid
+            .clone()
+            .filter(|id| local_accounts.iter().any(|a| a.steamid64 == *id))
+            .or_else(|| local_accounts.iter().find(|a| a.most_recent).map(|a| a.steamid64.clone()))
+            .or_else(|| local_accounts.iter().find(|a| a.auto_login).map(|a| a.steamid64.clone()))
+            .or_else(|| local_accounts.first().map(|a| a.steamid64.clone()));
         let mut app = Self {
             state,
             net: None,
             view: View::Home,
             menu_open: false,
-            folders_submenu: false,
-            profile_open: false,
+            profile_menu_open: false,
+            profile_chip_rect: None,
+            cracksteam_open: false,
+            cracksteam_busy: false,
+            cracksteam_step: 0,
+            cracksteam_label: String::new(),
+            cracksteam_result: None,
+            api_key_open: false,
+            api_key_input: String::new(),
+            key_status: None,
+            settings_open: false,
+            settings_fields: HashMap::new(),
             steam_running: false,
+            active_steamid,
+            local_accounts,
+            local_avatar_urls,
+            profile_avatar_urls: HashMap::new(),
+            profile_avatar_pending: HashSet::new(),
             spotlight_items: Vec::new(),
             spotlight_index: 0,
             spotlight_loading: false,
@@ -171,6 +211,91 @@ impl SteamBro {
 
     pub fn steam_path(&self) -> PathBuf {
         steam_local::resolve_steam_path(self.state.steam_path.as_deref())
+    }
+
+    pub fn active_account(&self) -> Option<&steam_local::LocalAccount> {
+        let id = self.active_steamid.as_deref()?;
+        self.local_accounts.iter().find(|a| a.steamid64 == id)
+    }
+
+    /// Avatar for a local Steam account: the local Steam client cache first,
+    /// then a one-time Steam Community profile fetch.
+    pub fn avatar_img_for(&mut self, steamid64: &str) -> Option<Img> {
+        if let Some(local_url) = self.local_avatar_urls.get(steamid64).cloned() {
+            return self.want_image(&local_url, None, 96);
+        }
+        if let Some(Some(url)) = self.profile_avatar_urls.get(steamid64).cloned() {
+            return self.want_image(&url, None, 96);
+        }
+        let should_spawn = !self.profile_avatar_urls.contains_key(steamid64)
+            && !self.profile_avatar_pending.contains(steamid64);
+        if should_spawn && self.net.is_some() {
+            self.profile_avatar_pending.insert(steamid64.to_string());
+            if let Some(net) = &self.net {
+                net::spawn_profile_avatar(net, steamid64.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn set_active_account(&mut self, steamid64: String, ctx: &mut Context) {
+        let Some(acc) = self
+            .local_accounts
+            .iter()
+            .find(|a| a.steamid64 == steamid64)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_steamid = Some(steamid64.clone());
+        self.state.active_steamid = Some(steamid64.clone());
+        self.state.save();
+        self.profile_menu_open = false;
+        let _ = self.avatar_img_for(&steamid64);
+        ctx.toast(
+            Some(Icon::Check),
+            format!("Active Steam profile: {}", acc.display_name()),
+        );
+    }
+
+    pub fn refresh_accounts(&mut self, ctx: &mut Context) {
+        let root = self.steam_path();
+        self.local_accounts = steam_local::load_local_accounts(&root);
+        self.local_avatar_urls = steam_local::local_avatar_urls(&root, &self.local_accounts);
+        let valid = self
+            .active_steamid
+            .as_ref()
+            .is_some_and(|id| self.local_accounts.iter().any(|a| a.steamid64 == *id));
+        if !valid {
+            self.active_steamid = self
+                .local_accounts
+                .iter()
+                .find(|a| a.most_recent)
+                .map(|a| a.steamid64.clone())
+                .or_else(|| {
+                    self.local_accounts
+                        .iter()
+                        .find(|a| a.auto_login)
+                        .map(|a| a.steamid64.clone())
+                })
+                .or_else(|| self.local_accounts.first().map(|a| a.steamid64.clone()));
+        }
+        self.state.active_steamid = self.active_steamid.clone();
+        self.state.save();
+        if let Some(id) = self.active_steamid.clone() {
+            let _ = self.avatar_img_for(&id);
+        }
+        ctx.toast(Some(Icon::Check), "Steam accounts refreshed.".to_string());
+    }
+
+    pub fn open_active_profile(&mut self, ctx: &mut Context) {
+        let Some(id) = self.active_steamid.clone() else {
+            return;
+        };
+        let url = format!("https://steamcommunity.com/profiles/{id}/");
+        if let Err(e) = crate::http::open_external(&url) {
+            ctx.toast(Some(Icon::Warning), e);
+        }
     }
 
     pub fn has_game(&self, appid: u64) -> bool {
@@ -310,10 +435,82 @@ impl SteamBro {
         self.paws_adding_appid = Some(appid);
         self.paws_error = None;
         self.paws_error_appid = None;
+        let api_key = self.state.api_key.clone().filter(|k| !k.trim().is_empty());
         if let Some(net) = &self.net {
-            net::spawn_paws_add(net, appid, name.to_string());
+            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone(), self.steam_path());
         }
-        ctx.toast(Some(Icon::Download), format!("Fetching bundle & adding via paws ({appid})…"));
+        let msg = if api_key.is_some() {
+            format!("Fetching bundle & ticket, adding ({appid})…")
+        } else {
+            format!("Fetching bundle & adding via paws ({appid})…")
+        };
+        ctx.toast(Some(Icon::Download), msg);
+    }
+
+    pub fn open_api_key_modal(&mut self) {
+        self.api_key_input = self.state.api_key.clone().unwrap_or_default();
+        self.api_key_open = true;
+    }
+
+    pub fn save_api_key(&mut self, ctx: &mut Context) {
+        let trimmed = self.api_key_input.trim().to_string();
+        self.state.api_key = if trimmed.is_empty() { None } else { Some(trimmed) };
+        self.state.save();
+        self.api_key_open = false;
+        self.key_status = None;
+        if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
+            net::spawn_key_status(net, key);
+        }
+        ctx.toast(Some(Icon::Check), "API key saved.".to_string());
+    }
+
+    pub fn remove_api_key(&mut self, ctx: &mut Context) {
+        self.state.api_key = None;
+        self.state.save();
+        self.api_key_input.clear();
+        self.api_key_open = false;
+        self.key_status = None;
+        ctx.toast(Some(Icon::Trash), "API key removed.".to_string());
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.menu_open = false;
+        self.profile_menu_open = false;
+    }
+
+    pub fn setting_field(&mut self, key: &'static str, default: &str) -> String {
+        self.settings_fields
+            .entry(key.to_string())
+            .or_insert_with(|| crate::paws_config::get_scalar(key).unwrap_or_else(|| default.to_string()))
+            .clone()
+    }
+
+    pub fn setting_bool(&self, key: &'static str, default_yes: bool) -> bool {
+        match crate::paws_config::get_scalar(key) {
+            Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on"),
+            None => default_yes,
+        }
+    }
+
+    pub fn toggle_setting_bool(&mut self, ctx: &mut Context, key: &'static str, default_yes: bool) {
+        let next = if self.setting_bool(key, default_yes) { "no" } else { "yes" };
+        match crate::paws_config::set_scalar(key, next) {
+            Ok(_) => ctx.toast(Some(Icon::Check), format!("{key} set to {next}.")),
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
+    pub fn save_setting_field(&mut self, ctx: &mut Context, key: &'static str) {
+        let value = self.settings_fields.get(key).cloned().unwrap_or_default();
+        match crate::paws_config::set_scalar(key, &value) {
+            Ok(_) => ctx.toast(Some(Icon::Check), format!("{key} saved.")),
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
+    pub fn setting_rows(&self, section: &'static str) -> usize {
+        crate::paws_config::count_section_rows(section)
     }
 
     pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
@@ -329,14 +526,22 @@ impl SteamBro {
         ctx.toast(Some(Icon::Trash), format!("Removing AppID {appid} via paws…"));
     }
 
-    pub fn copy_appid(&mut self, ctx: &mut Context, appid: u64) {
-        ctx.copy_text(appid.to_string());
-        ctx.toast(Some(Icon::Copy), format!("Copied AppID {appid}"));
-    }
-
     pub fn refresh_steam_status(&mut self) {
         if let Some(net) = &self.net {
             net::spawn_check_steam(net);
+        }
+    }
+
+    pub fn start_cracksteam_install(&mut self) {
+        if self.cracksteam_busy {
+            return;
+        }
+        self.cracksteam_busy = true;
+        self.cracksteam_step = 0;
+        self.cracksteam_label = "Starting…".to_string();
+        self.cracksteam_result = None;
+        if let Some(net) = &self.net {
+            net::spawn_cracksteam_install(net, self.steam_path());
         }
     }
 
@@ -606,12 +811,33 @@ impl SteamBro {
                     }
                 }
             }
+            Event::KeyStatusFetched { result } => {
+                self.key_status = Some(result);
+            }
             Event::PawsStatus { appid, installed } => {
                 self.paws_status_pending.remove(&appid);
                 self.paws_status_cache.insert(appid, installed);
             }
             Event::SteamStatus { running } => {
                 self.steam_running = running;
+            }
+            Event::ProfileAvatar { steamid64, result } => {
+                self.profile_avatar_pending.remove(&steamid64);
+                self.profile_avatar_urls.insert(steamid64, result);
+            }
+            Event::CrackSteamProgress { step, label } => {
+                self.cracksteam_step = step;
+                self.cracksteam_label = label;
+            }
+            Event::CrackSteamFinished { result } => {
+                self.cracksteam_busy = false;
+                self.cracksteam_step = net::CRACKSTEAM_TOTAL_STEPS;
+                match &result {
+                    Ok(msg) => self.cracksteam_label = msg.clone(),
+                    Err(e) => self.cracksteam_label = e.clone(),
+                }
+                self.cracksteam_result = Some(result);
+                self.refresh_steam_status();
             }
         }
     }
@@ -649,6 +875,12 @@ impl App for SteamBro {
         self.load_spotlight();
         self.load_next_discover_batch();
         self.refresh_steam_status();
+        if let Some(id) = self.active_steamid.clone() {
+            let _ = self.avatar_img_for(&id);
+        }
+        if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
+            net::spawn_key_status(net, key);
+        }
     }
 
     fn update(&mut self, ctx: &mut Context, info: &FrameInfo) {
@@ -676,17 +908,34 @@ impl App for SteamBro {
             if ctx.input.take_key(Key::Right) {
                 self.lightbox_step(1);
             }
-        } else if self.profile_open {
+        } else if self.cracksteam_open {
             if ctx.input.take_key(Key::Escape) {
-                self.profile_open = false;
+                self.cracksteam_open = false;
+            }
+        } else if self.api_key_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.api_key_open = false;
+            }
+        } else if self.settings_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.settings_open = false;
+            }
+        } else if self.profile_menu_open {
+            if ctx.input.take_key(Key::Escape) {
+                self.profile_menu_open = false;
             }
         } else if self.menu_open {
             if ctx.input.take_key(Key::Escape) {
                 self.menu_open = false;
-                self.folders_submenu = false;
             }
         }
-        if ctx.input.take_key(Key::Enter) && self.lightbox.is_none() && !self.profile_open {
+        if ctx.input.take_key(Key::Enter)
+            && self.lightbox.is_none()
+            && !self.cracksteam_open
+            && !self.api_key_open
+            && !self.settings_open
+            && !self.profile_menu_open
+        {
             let term = self.query.trim().to_string();
             if !term.is_empty() {
                 self.submit_search(&term);
@@ -726,7 +975,10 @@ impl App for SteamBro {
         ui::topbar::topbar(self, ctx, top_rect);
 
         ui::topbar::brand_menu(self, ctx);
-        ui::topbar::profile_modal(self, ctx);
+        ui::topbar::profile_menu(self, ctx);
+        ui::topbar::cracksteam_modal(self, ctx);
+        ui::topbar::api_key_modal(self, ctx);
+        ui::settings::settings_modal(self, ctx);
         if self.lightbox.is_some() {
             ui::lightbox::lightbox(self, ctx);
         }

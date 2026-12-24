@@ -54,6 +54,9 @@ pub enum Event {
         appid: u64,
         result: Result<String, String>,
     },
+    KeyStatusFetched {
+        result: Result<crate::tickets::KeyStatus, String>,
+    },
     PawsRemoveFinished {
         appid: u64,
         result: Result<u64, String>,
@@ -65,7 +68,20 @@ pub enum Event {
     SteamStatus {
         running: bool,
     },
+    ProfileAvatar {
+        steamid64: String,
+        result: Option<String>,
+    },
+    CrackSteamProgress {
+        step: u8,
+        label: String,
+    },
+    CrackSteamFinished {
+        result: Result<String, String>,
+    },
 }
+
+pub const CRACKSTEAM_TOTAL_STEPS: u8 = 5;
 
 #[derive(Clone)]
 pub struct Emitter {
@@ -298,9 +314,25 @@ pub fn spawn_detail(net: &Net, seq: u64, appid: u64) {
     });
 }
 
-pub fn spawn_paws_add(net: &Net, appid: u64, name: String) {
+pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>, steam_path: std::path::PathBuf) {
     net.api(move |em| {
-        let result = crate::steam_local::add_game_via_paws(appid, &name);
+        let result = crate::steam_local::add_game_via_paws(appid, &name).map(|msg| {
+            let msg = match &api_key {
+                Some(key) => match crate::tickets::fetch_and_install(appid, key) {
+                    Ok(t) => format!("{msg} {t}"),
+                    Err(e) => format!("{msg} (ticket not installed: {e})"),
+                },
+                None => msg,
+            };
+            if crate::steam_local::is_steam_running() {
+                match crate::steam_local::restart_steam(&steam_path) {
+                    Ok(_) => format!("{msg} Restarted Steam to apply it."),
+                    Err(e) => format!("{msg} (couldn't restart Steam: {e})"),
+                }
+            } else {
+                msg
+            }
+        });
         em.emit(Event::PawsAddFinished { appid, result });
     });
 }
@@ -309,6 +341,13 @@ pub fn spawn_paws_remove(net: &Net, appid: u64) {
     net.api(move |em| {
         let result = crate::steam_local::remove_game_via_paws(appid);
         em.emit(Event::PawsRemoveFinished { appid, result });
+    });
+}
+
+pub fn spawn_key_status(net: &Net, api_key: String) {
+    net.api(move |em| {
+        let result = crate::tickets::fetch_key_status(&api_key);
+        em.emit(Event::KeyStatusFetched { result });
     });
 }
 
@@ -323,6 +362,22 @@ pub fn spawn_check_steam(net: &Net) {
     net.api(move |em| {
         let running = crate::steam_local::is_steam_running();
         em.emit(Event::SteamStatus { running });
+    });
+}
+
+pub fn spawn_cracksteam_install(net: &Net, steam_root: std::path::PathBuf) {
+    net.api(move |em| {
+        let result = crate::steam_local::install_cracksteam(&steam_root, |step, label| {
+            em.emit(Event::CrackSteamProgress { step, label: label.to_string() });
+        });
+        em.emit(Event::CrackSteamFinished { result });
+    });
+}
+
+pub fn spawn_profile_avatar(net: &Net, steamid64: String) {
+    net.api(move |em| {
+        let result = crate::steam_local::fetch_profile_avatar_url(&steamid64);
+        em.emit(Event::ProfileAvatar { steamid64: steamid64.clone(), result });
     });
 }
 

@@ -7,7 +7,7 @@
 /// Performs a GET request with a timeout (seconds) and a response size cap.
 /// Returns the response body for 2xx responses.
 pub fn get(url: &str, timeout_secs: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
-    imp::get_with_headers(url, "SteamBro/1.0.7 (Steam store browser)", &[], timeout_secs, max_bytes)
+    imp::request("GET", url, "SteamBro/1.0.7 (Steam store browser)", &[], None, timeout_secs, max_bytes)
 }
 
 /// Performs a GET request with custom User-Agent and extra `(name, value)` headers.
@@ -18,7 +18,19 @@ pub fn get_with_headers(
     timeout_secs: u32,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    imp::get_with_headers(url, user_agent, extra_headers, timeout_secs, max_bytes)
+    imp::request("GET", url, user_agent, extra_headers, None, timeout_secs, max_bytes)
+}
+
+/// Performs a POST request with a body and extra `(name, value)` headers.
+pub fn post_with_headers(
+    url: &str,
+    user_agent: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    timeout_secs: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    imp::request("POST", url, user_agent, extra_headers, Some(body), timeout_secs, max_bytes)
 }
 
 /// Opens an `http(s)` or `steam://` URL with the user's default handler.
@@ -104,10 +116,12 @@ mod imp {
         Ok((secure, host.trim_matches(|c| c == '[' || c == ']').to_string(), port, path))
     }
 
-    pub fn get_with_headers(
+    pub fn request(
+        verb_str: &str,
         url: &str,
         user_agent: &str,
         extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
         timeout_secs: u32,
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
@@ -130,7 +144,7 @@ mod imp {
             let host_w = wide(&host);
             let connect = Handle::new(WinHttpConnect(session.0, host_w.as_ptr(), port, 0), "WinHttpConnect")?;
 
-            let verb = wide("GET");
+            let verb = wide(verb_str);
             let path_w = wide(&path);
             let mut flags = 0u32;
             if secure {
@@ -160,6 +174,9 @@ mod imp {
             );
 
             let mut header_str = String::from("Accept: application/json, image/*, */*\r\n");
+            if body.is_some() {
+                header_str.push_str("Content-Type: application/json\r\n");
+            }
             for (k, v) in extra_headers {
                 header_str.push_str(k);
                 header_str.push_str(": ");
@@ -167,13 +184,17 @@ mod imp {
                 header_str.push_str("\r\n");
             }
             let headers = wide(&header_str);
+            let (body_ptr, body_len) = match body {
+                Some(b) => (b.as_ptr() as *const c_void, b.len() as u32),
+                None => (std::ptr::null(), 0),
+            };
             if WinHttpSendRequest(
                 request.0,
                 headers.as_ptr(),
                 (headers.len() - 1) as u32,
-                std::ptr::null(),
-                0,
-                0,
+                body_ptr,
+                body_len,
+                body_len,
                 0,
             ) == 0
             {
@@ -193,10 +214,6 @@ mod imp {
                 &mut status_len,
                 std::ptr::null_mut(),
             );
-            if !(200..300).contains(&status) {
-                return Err(format!("HTTP {status}"));
-            }
-
             let mut out: Vec<u8> = Vec::new();
             let mut chunk = vec![0u8; 32 * 1024];
             loop {
@@ -217,6 +234,17 @@ mod imp {
                 if out.len() > max_bytes {
                     return Err("response too large".into());
                 }
+            }
+            // a non-2xx response's body often carries the real, specific error (an api's own json
+            // {"error": "..."}) - keep it in the error string instead of collapsing to "HTTP 502"
+            // and losing the one piece of information a caller could actually act on.
+            if !(200..300).contains(&status) {
+                let body_text = String::from_utf8_lossy(&out);
+                return Err(if body_text.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {}", body_text.trim())
+                });
             }
             if out.is_empty() {
                 return Err("empty response".into());
@@ -259,10 +287,12 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn get_with_headers(
+    pub fn request(
+        _verb_str: &str,
         _url: &str,
         _user_agent: &str,
         _extra_headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
         _timeout_secs: u32,
         _max_bytes: usize,
     ) -> Result<Vec<u8>, String> {

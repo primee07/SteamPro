@@ -164,7 +164,7 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     ui.painter().text(vec2(info_x, iy), &title_l, theme::TEXT);
     iy += title_l.size.y + 7.0;
 
-    let mut meta_parts = vec![format!("App ID: {appid}")];
+    let mut meta_parts = Vec::new();
     if !d.developers.is_empty() {
         let devs = d.developers.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
         meta_parts.push(format!("Dev: {devs}"));
@@ -374,55 +374,60 @@ fn hero_card(app: &mut SteamBro, ui: &mut Ui, d: &GameDetail) {
     }
     ay += 48.0;
 
+    let has_key = app.state.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    let has_ticket = crate::tickets::has_ticket(appid);
+
     let (status_msg, status_col) = if is_adding {
         ("Fetching Lua & manifest, installing via paws…".to_string(), theme::ACCENT)
     } else if is_removing {
         ("Removing game via paws CLI…".to_string(), theme::DANGER_SOFT)
     } else if let Some(err) = &app.paws_error && app.paws_error_appid == Some(appid) {
         (err.clone(), theme::DANGER_SOFT)
+    } else if has_ticket {
+        if installed {
+            ("Added & ticketed for online play. Click to re-fetch.".to_string(), theme::SALE_SOFT)
+        } else {
+            ("Fetches Lua & manifest via APIs, adds with paws CLI.".to_string(), theme::TEXT_DIM)
+        }
+    } else if has_key {
+        let text = match &app.key_status {
+            Some(Ok(s)) => {
+                let when = if s.lifetime { "Lifetime".to_string() } else { s.expires_at_utc.clone().unwrap_or_else(|| "unknown expiry".to_string()) };
+                format!("API key active ({when}), {}/{} left. Add Game also fetches this game's ticket.", s.remaining, s.monthly_limit)
+            }
+            Some(Err(e)) => format!("API key problem: {e}"),
+            None => "Checking API key status…".to_string(),
+        };
+        (text, theme::TEXT_DIM)
     } else if installed {
-        ("Added & managed via paws CLI. Click to re-fetch.".to_string(), theme::SALE_SOFT)
+        ("Added, but not ticketed for online play - add an API key to fix that.".to_string(), theme::SALE_SOFT)
     } else {
-        ("Fetches Lua & manifest via APIs, adds with paws CLI.".to_string(), theme::TEXT_DIM)
+        ("Want to play online on real servers? Add an API key below.".to_string(), theme::ACCENT)
     };
     let st_style = TextStyle::new(11.0).wrap(aw);
     let st_l = ui.layout_text(&status_msg, &st_style);
     ui.painter().text(vec2(ax, ay), &st_l, status_col);
+    ay += st_l.size.y + 10.0;
 
     let util_y = ac_r.max.y - 15.0 - 30.0;
-    let rm_w = if installed && !busy { 86.0 } else { 0.0 };
-    let copy_w = if rm_w > 0.0 { aw - rm_w - 8.0 } else { aw };
-    let copy_r = rect(ax, util_y, copy_w, 30.0);
-    let copy_label = format!("Copy ID · {appid}");
-    if widgets::glass_button(
-        ui,
-        ("det-copy-id", appid),
-        copy_r,
-        &copy_label,
-        Some(Icon::Copy),
-        BtnVariant::Ghost,
-        8.0,
-        true,
-    )
-    .clicked()
-    {
-        app.copy_appid(ui.ctx, appid);
-    }
-    if rm_w > 0.0 {
-        let rm_r = rect(copy_r.max.x + 8.0, util_y, rm_w, 30.0);
-        if widgets::glass_button(
-            ui,
-            ("det-rm-game", appid),
-            rm_r,
-            "Remove",
-            Some(Icon::Trash),
-            BtnVariant::DangerGhost,
-            8.0,
-            true,
-        )
-        .clicked()
-        {
-            app.remove_game(ui.ctx, appid);
+    let show_rm_btn = installed && !busy;
+    let show_key_btn = !busy && !has_key && !has_ticket;
+    let side_slots = (show_rm_btn as u32) + (show_key_btn as u32);
+    let mut side_x = ax;
+    if side_slots > 0 {
+        let side_w = (aw - 8.0 * (side_slots as f32 - 1.0).max(0.0)) / side_slots as f32;
+        if show_key_btn {
+            let key_r = rect(side_x, util_y, side_w, 30.0);
+            if widgets::glass_button(ui, ("det-add-api-key", appid), key_r, "Add API Key", Some(Icon::Link), BtnVariant::Ghost, 8.0, true).clicked() {
+                app.open_api_key_modal();
+            }
+            side_x = key_r.max.x + 8.0;
+        }
+        if show_rm_btn {
+            let rm_r = rect(side_x, util_y, side_w, 30.0);
+            if widgets::glass_button(ui, ("det-rm-game", appid), rm_r, "Remove", Some(Icon::Trash), BtnVariant::DangerGhost, 8.0, true).clicked() {
+                app.remove_game(ui.ctx, appid);
+            }
         }
     }
 }

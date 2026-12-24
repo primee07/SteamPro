@@ -1,0 +1,282 @@
+use std::path::{Path, PathBuf};
+
+/// Mirrors paws' `steam/vdf.py` byte-for-byte: Steam's own depot downloader reads
+/// `config.vdf`'s `depots/<id>/DecryptionKey` directly, independently of whatever SLSsteam's
+/// `KeyCache::sync()` does with config.yaml's own `DecryptionKeys` section on its own schedule -
+/// so an add that skips this never actually lets Steam decrypt the depot, no matter how correct
+/// config.yaml is.
+pub fn config_vdf_path(steam_root: &Path) -> Option<PathBuf> {
+    let p = steam_root.join("config").join("config.vdf");
+    p.is_file().then_some(p)
+}
+
+fn detect_indent(text: &str, position: usize) -> String {
+    let line_start = text[..position].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &text[line_start..position];
+    let tabs: String = prefix.chars().take_while(|&c| c == '\t').collect();
+    if tabs.is_empty() { "\t".to_string() } else { tabs }
+}
+
+fn find_quoted(content: &str, from: usize, needle: &str) -> Option<usize> {
+    content[from..].find(needle).map(|i| from + i)
+}
+
+/// First `"<depot_id>"` (optional whitespace) `{` in `content`, returning the offset right after
+/// that opening brace - same anchor paws' own regex `"{depot}"\s*\{` lands on.
+fn find_depot_open(content: &str, depot_id: &str) -> Option<usize> {
+    let needle = format!("\"{depot_id}\"");
+    let bytes = content.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = find_quoted(content, start, &needle) {
+        let mut i = pos + needle.len();
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'{' {
+            return Some(i + 1);
+        }
+        start = pos + needle.len();
+    }
+    None
+}
+
+/// Walks forward from right after a block's opening brace to the offset right after its matching
+/// closing brace (depth-counted, so nested blocks inside don't end it early).
+fn block_end_after(content: &str, open_end: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open_end;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ci(content: &str, from: usize, pattern: &str) -> Option<usize> {
+    let hay = content[from..].to_ascii_lowercase();
+    hay.find(&pattern.to_ascii_lowercase()).map(|i| from + i)
+}
+
+/// `"Software"{"Valve"{"Steam"{` (whitespace-tolerant, case-insensitive) - the block every fresh
+/// config.vdf has, and the anchor a brand new `depots` section has to go right after.
+fn find_steam_block_end(content: &str) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    for name in ["software", "valve", "steam"] {
+        let quoted = format!("\"{name}\"");
+        let pos = find_ci(content, i, &quoted)?;
+        i = pos + quoted.len();
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'{' {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+fn make_depot_block(depot_id: &str, key_hash: &str, vdf: &str) -> String {
+    let indent = find_first_depot_indent(vdf).unwrap_or_else(|| "\t".repeat(5));
+    format!("{indent}\"{depot_id}\"\n{indent}{{\n{indent}\t\"DecryptionKey\"\t\t\"{key_hash}\"\n{indent}}}")
+}
+
+/// Same heuristic as paws' `_make_depot_block`: find any existing `\t+"<digits>"\s*\{` anywhere
+/// in the file to match the ambient indent depth real depot blocks sit at.
+fn find_first_depot_indent(vdf: &str) -> Option<String> {
+    let bytes = vdf.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            let mut j = i + 1;
+            let mut all_digit = j < bytes.len();
+            while j < bytes.len() && bytes[j] != b'"' {
+                if !bytes[j].is_ascii_digit() {
+                    all_digit = false;
+                }
+                j += 1;
+            }
+            if all_digit && j < bytes.len() && j > start + 1 {
+                let mut k = j + 1;
+                while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'{' {
+                    let line_start = vdf[..start].rfind('\n').map(|x| x + 1).unwrap_or(0);
+                    let indent: String = vdf[line_start..start].chars().take_while(|&c| c == '\t').collect();
+                    if !indent.is_empty() {
+                        return Some(indent);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn with_depots_section(content: &str, block: &str) -> Result<String, String> {
+    let end = find_steam_block_end(content).ok_or_else(|| "config.vdf has no Software > Valve > Steam section to put the keys in".to_string())?;
+    let indent = detect_indent(content, end) + "\t";
+    let section = format!("\n{indent}\"depots\"\n{indent}{{\n{block}\n{indent}}}");
+    Ok(format!("{}{}{}", &content[..end], section, &content[end..]))
+}
+
+fn merge_depot_keys(content: &str, depots: &[(String, String)]) -> Result<(String, usize), String> {
+    let mut content = content.to_string();
+    let mut injected = 0usize;
+    for (depot_id, key_hash) in depots {
+        if let Some(open_end) = find_depot_open(&content, depot_id) {
+            let block_end = block_end_after(&content, open_end).unwrap_or(open_end);
+            let block = &content[open_end..block_end];
+            if block.contains("\"DecryptionKey\"") {
+                continue;
+            }
+            let indent = detect_indent(&content, open_end) + "\t";
+            let line = format!("\n{indent}\"DecryptionKey\"\t\t\"{key_hash}\"");
+            content.insert_str(open_end, &line);
+            injected += 1;
+        } else {
+            let block = make_depot_block(depot_id, key_hash, &content);
+            if let Some(section_pos) = find_depots_section_open(&content) {
+                content.insert_str(section_pos, &format!("\n{block}"));
+            } else {
+                content = with_depots_section(&content, &block)?;
+            }
+            injected += 1;
+        }
+    }
+    Ok((content, injected))
+}
+
+fn find_depots_section_open(content: &str) -> Option<usize> {
+    let pos = find_ci(content, 0, "\"depots\"")?;
+    let bytes = content.as_bytes();
+    let mut i = pos + "\"depots\"".len();
+    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'{' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn count_verified(content: &str, depots: &[(String, String)]) -> usize {
+    let mut verified = 0usize;
+    for (depot_id, _) in depots {
+        let needle = format!("\"{depot_id}\"");
+        if let Some(i) = content.find(&needle) {
+            let window = &content[i..(i + 250).min(content.len())];
+            if window.contains("DecryptionKey") {
+                verified += 1;
+            }
+        }
+    }
+    verified
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension("paws_tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("couldn't write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("couldn't replace {}: {e}", path.display()))
+}
+
+/// Injects every `(depot_id, key_hash)` pair straight into Steam's own `config.vdf`, same
+/// regex-and-splice algorithm `steam/vdf.py::inject_depot_keys` uses, including its re-read/
+/// re-merge/re-write retry loop for when Steam itself races the write by saving the file on exit.
+pub fn inject_depot_keys(steam_root: &Path, depots: &[(String, String)]) -> Result<(usize, usize), String> {
+    if depots.is_empty() {
+        return Ok((0, 0));
+    }
+    let path = config_vdf_path(steam_root).ok_or_else(|| "no config.vdf, steam not found".to_string())?;
+    let mut content = std::fs::read_to_string(&path).map_err(|e| format!("couldn't read config.vdf: {e}"))?;
+    if content.is_empty() {
+        return Err("config.vdf is empty".to_string());
+    }
+
+    let (merged, mut injected) = merge_depot_keys(&content, depots)?;
+    atomic_write(&path, &merged)?;
+    content = merged;
+
+    let mut verified = count_verified(&content, depots);
+    for _ in 0..2 {
+        if verified > 0 {
+            break;
+        }
+        content = std::fs::read_to_string(&path).map_err(|e| format!("couldn't read config.vdf: {e}"))?;
+        let (merged, inj) = merge_depot_keys(&content, depots)?;
+        if inj == 0 {
+            break;
+        }
+        injected = inj;
+        atomic_write(&path, &merged)?;
+        content = merged;
+        verified = count_verified(&content, depots);
+    }
+    Ok((injected, verified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SKELETON: &str = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t}\n\t\t}\n\t}\n}\n";
+
+    #[test]
+    fn injects_into_fresh_file_with_no_depots_section() {
+        let depots = vec![("620".to_string(), "abc123".to_string())];
+        let (merged, injected) = merge_depot_keys(SKELETON, &depots).unwrap();
+        assert_eq!(injected, 1);
+        assert!(merged.contains("\"depots\""));
+        assert!(merged.contains("\"620\""));
+        assert!(merged.contains("\"DecryptionKey\"\t\t\"abc123\""));
+    }
+
+    #[test]
+    fn injects_into_existing_depot_block_without_key() {
+        let vdf = format!("{}\n\"depots\"\n{{\n\t\"620\"\n\t{{\n\t\t\"name\"\t\t\"test\"\n\t}}\n}}\n", SKELETON.trim_end());
+        let depots = vec![("620".to_string(), "deadbeef".to_string())];
+        let (merged, injected) = merge_depot_keys(&vdf, &depots).unwrap();
+        assert_eq!(injected, 1);
+        assert!(merged.contains("\"DecryptionKey\"\t\t\"deadbeef\""));
+    }
+
+    #[test]
+    fn skips_a_depot_that_already_has_a_key() {
+        let vdf = "\"depots\"\n{\n\t\"620\"\n\t{\n\t\t\"DecryptionKey\"\t\t\"existing\"\n\t}\n}\n";
+        let depots = vec![("620".to_string(), "new".to_string())];
+        let (merged, injected) = merge_depot_keys(vdf, &depots).unwrap();
+        assert_eq!(injected, 0);
+        assert!(merged.contains("\"existing\""));
+        assert!(!merged.contains("\"new\""));
+    }
+
+    #[test]
+    fn full_inject_round_trip_through_a_real_file() {
+        let dir = std::env::temp_dir().join(format!("steambro_vdf_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join("config.vdf"), SKELETON).unwrap();
+        let depots = vec![("620".to_string(), "abc123".to_string())];
+        let (injected, verified) = inject_depot_keys(&dir, &depots).unwrap();
+        assert_eq!(injected, 1);
+        assert_eq!(verified, 1);
+        let on_disk = std::fs::read_to_string(dir.join("config").join("config.vdf")).unwrap();
+        assert!(on_disk.contains("\"DecryptionKey\"\t\t\"abc123\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
