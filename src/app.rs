@@ -85,6 +85,7 @@ pub struct SteamBro {
     pub cracksteam_label: String,
     pub cracksteam_result: Option<Result<String, String>>,
     pub cracksteam_uninstalling: bool,
+    pub fixing_content_encrypted: bool,
     pub update_checking: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
@@ -165,6 +166,7 @@ impl SteamBro {
             cracksteam_label: String::new(),
             cracksteam_result: None,
             cracksteam_uninstalling: false,
+            fixing_content_encrypted: false,
             update_checking: false,
             api_key_open: false,
             api_key_input: String::new(),
@@ -567,6 +569,17 @@ impl SteamBro {
         ctx.toast(Some(Icon::Trash), "Uninstalling Crack Steam…".to_string());
     }
 
+    pub fn fix_content_encrypted(&mut self, ctx: &mut Context) {
+        if self.fixing_content_encrypted {
+            return;
+        }
+        self.fixing_content_encrypted = true;
+        if let Some(net) = &self.net {
+            net::spawn_fix_content_encrypted(net, self.steam_path());
+        }
+        ctx.toast(Some(Icon::Download), "Checking every game for orphaned depot keys…".to_string());
+    }
+
     pub fn check_for_updates(&mut self, ctx: &mut Context) {
         if self.update_checking {
             return;
@@ -898,6 +911,14 @@ impl SteamBro {
                     Err(e) => ctx.toast(Some(Icon::Warning), e),
                 }
                 self.refresh_steam_status();
+            }
+            Event::ContentEncryptedFixed { result } => {
+                self.fixing_content_encrypted = false;
+                match result {
+                    Ok(0) => ctx.toast(Some(Icon::Check), "No orphaned depot keys found - everything's clean.".to_string()),
+                    Ok(n) => ctx.toast(Some(Icon::Check), format!("Removed {n} orphaned depot row(s). Restart Steam to apply.")),
+                    Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
             }
             Event::UpdateChecked { result, manual } => {
                 self.update_checking = false;

@@ -82,6 +82,14 @@ pub fn settings_modal(app: &mut SteamBro, ctx: &mut Context) {
                     app.check_for_updates(ui.ctx);
                 }
 
+                let row = ui.allocate(vec2(w, ROW_H + 6.0));
+                let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);
+                row_label(ui, r, "Removes depot keys/manifests a game no longer has, so a changed bundle stops showing \"Content is encrypted\".");
+                let btn_r = rect(r.max.x - 170.0, r.center().y - 15.0, 170.0, 30.0);
+                if widgets::glass_button(ui, "set-fix-encrypted", btn_r, "Fix Content Encrypted", Some(Icon::Check), BtnVariant::Ghost, 8.0, !app.fixing_content_encrypted).clicked() {
+                    app.fix_content_encrypted(ui.ctx);
+                }
+
                 section_label(ui, "Crack Steam");
                 let row = ui.allocate(vec2(w, ROW_H + 6.0));
                 let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);

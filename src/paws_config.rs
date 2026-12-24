@@ -939,6 +939,78 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
     Ok(removed)
 }
 
+/// Sweeps every game's config at once for the same orphan-row pattern `add_bundle_native` now
+/// prunes per-game on every future re-add: an `AdditionalDepots` or `ManifestIds` row for a depot
+/// that has no matching `DecryptionKeys` entry at all - Steam still tries to download it (it's in
+/// the config Steam reads) but can never decrypt it, surfacing as "Content is encrypted"/"Missing
+/// decryption key" in the download queue. Rows added before the prune fix existed need a one-time
+/// sweep; this is that sweep, exposed as a Settings button since it covers every game in one pass
+/// rather than only the one being re-added right now.
+pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, String> {
+    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+
+    let dk_ids: std::collections::HashSet<u64> = section_header_index(&lines, "DecryptionKeys")
+        .map(|header| {
+            let end = block_end(&lines, header);
+            lines[header + 1..end].iter().filter_map(|l| row_key(l)).filter_map(|k| k.parse().ok()).collect()
+        })
+        .unwrap_or_default();
+
+    let mut removed = 0usize;
+    let mut depot_ids: Vec<String> = Vec::new();
+    let mut manifest_pairs: Vec<(String, String)> = Vec::new();
+
+    for section in ["AdditionalDepots", "ManifestIds"] {
+        loop {
+            let Some(header) = section_header_index(&lines, section) else { break };
+            let end = block_end(&lines, header);
+            let mut i = header + 1;
+            let mut found = None;
+            while i < end.min(lines.len()) {
+                if let Some(key) = row_key(&lines[i])
+                    && let Ok(id) = key.parse::<u64>()
+                    && !dk_ids.contains(&id)
+                {
+                    found = Some((i, key));
+                    break;
+                }
+                i += 1;
+            }
+            let Some((i, key)) = found else { break };
+            if section == "ManifestIds"
+                && let Some(value) = lines[i].trim_start().split_once(':').and_then(|(_, v)| v.split('#').next()).map(str::trim)
+            {
+                manifest_pairs.push((key.clone(), value.to_string()));
+            }
+            if section == "AdditionalDepots" {
+                depot_ids.push(key);
+            }
+            lines.remove(i);
+            removed += 1;
+        }
+    }
+
+    if removed == 0 {
+        return Ok(0);
+    }
+    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+
+    if let Some(root) = steam_root {
+        if !depot_ids.is_empty() {
+            let _ = crate::vdf::remove_depot_keys(root, &depot_ids);
+        }
+        for (depot, manifest) in &manifest_pairs {
+            let filename = format!("{depot}_{manifest}.manifest");
+            for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
+                let _ = fs::remove_file(dir.join(&filename));
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 pub fn has_game_native(appid: u64) -> Option<bool> {
     let path = find_config_path()?;
     let lines = read_lines(&path).ok()?;

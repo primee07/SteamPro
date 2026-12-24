@@ -84,6 +84,9 @@ pub enum Event {
     CrackSteamUninstallFinished {
         result: Result<String, String>,
     },
+    ContentEncryptedFixed {
+        result: Result<usize, String>,
+    },
     UpdateChecked {
         result: Result<Option<crate::selfupdate::AvailableUpdate>, String>,
         manual: bool,
@@ -411,6 +414,16 @@ pub fn spawn_cracksteam_uninstall(net: &Net, steam_root: std::path::PathBuf) {
     net.api(move |em| {
         let result = crate::crackproxy::uninstall(&steam_root);
         em.emit(Event::CrackSteamUninstallFinished { result });
+    });
+}
+
+pub fn spawn_fix_content_encrypted(net: &Net, steam_root: std::path::PathBuf) {
+    net.api(move |em| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::paws_config::fix_content_encrypted_all(steam_root.is_dir().then_some(steam_root.as_path()))
+        }))
+        .unwrap_or_else(|_| Err("internal error while scanning config.yaml (see steambro.log)".to_string()));
+        em.emit(Event::ContentEncryptedFixed { result });
     });
 }
 
