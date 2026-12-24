@@ -45,10 +45,22 @@ fn spec(name: &str) -> &'static FileSpec {
     FILES.iter().find(|f| f.name == name).expect("unknown crackproxy file")
 }
 
+fn fetch_with_fallback(url: &str, name: &str, log: &mut crate::applog::AddLog) -> Result<Vec<u8>, String> {
+    const MAX: usize = 64 * 1024 * 1024;
+    match crate::http::get(url, 120, MAX) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            log.step(format!("WinHTTP couldn't fetch {name} ({e}) - retrying via curl.exe"));
+            crate::http::get_via_curl(url, 120, MAX)
+                .map_err(|c| format!("couldn't download {name}: WinHTTP: {e}; curl.exe: {c}"))
+        }
+    }
+}
+
 fn download_and_verify(spec: &FileSpec, dest_dir: &Path, log: &mut crate::applog::AddLog) -> Result<(), String> {
     let url = format!("{RELEASE_BASE}{}", spec.name);
     log.step(format!("downloading {}", spec.name));
-    let bytes = crate::http::get(&url, 120, 64 * 1024 * 1024).map_err(|e| format!("couldn't download {}: {e}", spec.name))?;
+    let bytes = fetch_with_fallback(&url, spec.name, log)?;
     let got = crate::sha256::hex_digest(&bytes);
     if !got.eq_ignore_ascii_case(spec.sha256) {
         return Err(format!(
