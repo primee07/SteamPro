@@ -92,7 +92,7 @@ pub fn detect_steam_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn reg_query_value(key: &str, value: &str) -> Option<String> {
+pub fn reg_query_value(key: &str, value: &str) -> Option<String> {
     let output = Command::new("reg")
         .args(["query", key, "/v", value])
         .creation_flags(CREATE_NO_WINDOW)

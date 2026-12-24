@@ -1,7 +1,12 @@
-//! Downloads, SHA256-verifies and runs the Crack Steam installer (SLSProxy.exe +
-//! SLSPayload.dll + SLSInstaller.exe + install.ps1 + updates.yaml) from the
-//! AroseEditor/hammer v1.0.7 release - replaces the old single-dwmapi.dll flow
-//! entirely, since that approach gets auto-deleted by some games' anti-cheat.
+//! Downloads, SHA256-verifies and runs the Crack Steam IFEO loader (SLSLoader.exe
+//! + SLSPayload.dll + updates.yaml) from the AroseEditor/hammer v1.0.7 release.
+//!
+//! SLSLoader.exe registers itself as the IFEO debugger for steam.exe (no exe
+//! rename, no PowerShell middleman) - every normal steam.exe launch is
+//! transparently redirected through it, which creates the real client under
+//! DEBUG_ONLY_THIS_PROCESS (so the IFEO entry never recurses into itself),
+//! injects SLSPayload.dll once the client's modules are guaranteed mapped (the
+//! Windows debug-event API, not a suspended-process poll loop), then resumes it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +20,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const RELEASE_BASE: &str = "https://github.com/AroseEditor/hammer/releases/download/v1.0.7/";
 
+const IFEO_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\steam.exe";
+
 struct FileSpec {
     name: &'static str,
     sha256: &'static str,
@@ -22,27 +29,30 @@ struct FileSpec {
 
 // sha256 computed directly off the actual release assets - update both the hash
 // and whatever changed on the release together, they're a pair.
-const FILES: [FileSpec; 5] = [
-    FileSpec { name: "SLSProxy.exe", sha256: "491cf3d602484ccd173ae07f103a44b3f57acda2fbd1c8570f3ff73dd24673ba" },
-    FileSpec { name: "SLSPayload.dll", sha256: "62e843529a42313bcbb8ca80e76e5f7699d86a7d3ee4828a7b0d5570fc559731" },
-    FileSpec { name: "SLSInstaller.exe", sha256: "b3ae777013f36ae089e57b3dbeaec80981a3f2344dfc42fd1d97f6ff1ebf346c" },
-    FileSpec { name: "install.ps1", sha256: "aa891db4414c2587b288cda355000e6d2fcfe6479e8a24376182502bb63b466e" },
+const FILES: [FileSpec; 3] = [
+    FileSpec { name: "SLSLoader.exe", sha256: "a15768d90866b1bf608966c780fe2f555cdb7dd56a4c8848fd9d2a81ed21cb9a" },
+    FileSpec { name: "SLSPayload.dll", sha256: "1c5b1091a3af0e357471307612149f6a3fee80feb5bbffa8fe611ca1754f8488" },
     FileSpec { name: "updates.yaml", sha256: "2edf5439298d785f85ed785893fa8d7a2a099476ba64fbd2a895882311c43a2a" },
 ];
 
-/// Whether Crack Steam is already installed in `steam_root` - the one state
-/// install.ps1 itself treats as authoritative (same file `SLSInstaller.exe
-/// status` reads).
-pub fn is_installed(steam_root: &Path) -> bool {
-    steam_root.join("sls-installer-backup").join("state.json").is_file()
+/// Whether Crack Steam is already installed: the IFEO Debugger entry for
+/// steam.exe points at an SLSLoader.exe - the one state SLSLoader.exe itself
+/// writes on `--install` and clears on `--uninstall`.
+pub fn is_installed(_steam_root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::steam_local::reg_query_value(IFEO_KEY, "Debugger")
+            .map(|v| v.to_ascii_lowercase().contains("slsloader.exe"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn stage_dir() -> PathBuf {
     std::env::temp_dir().join("steambro_crackproxy")
-}
-
-fn spec(name: &str) -> &'static FileSpec {
-    FILES.iter().find(|f| f.name == name).expect("unknown crackproxy file")
 }
 
 fn fetch_with_fallback(url: &str, name: &str, log: &mut crate::applog::AddLog) -> Result<Vec<u8>, String> {
@@ -73,44 +83,48 @@ fn download_and_verify(spec: &FileSpec, dest_dir: &Path, log: &mut crate::applog
     Ok(())
 }
 
-fn run_installer(dir: &Path, verb: &str, steam_root: &Path, log: &mut crate::applog::AddLog) -> Result<String, String> {
-    let installer = dir.join("SLSInstaller.exe");
-    log.step(format!("running {verb} via {}", installer.display()));
+fn run_loader(dir: &Path, verb: &str, log: &mut crate::applog::AddLog) -> Result<String, String> {
+    let loader = dir.join("SLSLoader.exe");
+    log.step(format!("running {verb} via {}", loader.display()));
 
-    let mut cmd = Command::new(&installer);
-    cmd.arg(verb).arg("--steam-dir").arg(steam_root);
+    let mut cmd = Command::new(&loader);
+    cmd.arg(verb);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().map_err(|e| format!("couldn't run SLSInstaller.exe: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("couldn't run SLSLoader.exe: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    log.step(format!("installer output:\n{stdout}"));
+    log.step(format!("loader exit: {}", output.status));
+    if !stdout.is_empty() {
+        log.step(format!("loader stdout:\n{stdout}"));
+    }
     if !stderr.is_empty() {
-        log.step(format!("installer stderr:\n{stderr}"));
+        log.step(format!("loader stderr:\n{stderr}"));
     }
 
     if !output.status.success() {
-        return Err(if !stdout.is_empty() {
-            stdout
-        } else if !stderr.is_empty() {
+        return Err(if !stderr.is_empty() {
             stderr
+        } else if !stdout.is_empty() {
+            stdout
         } else {
-            format!("SLSInstaller.exe {verb} failed with no output")
+            format!("SLSLoader.exe {verb} failed with no output")
         });
     }
     Ok(stdout)
 }
 
-pub const INSTALL_TOTAL_STEPS: u8 = 3;
+pub const INSTALL_TOTAL_STEPS: u8 = 2;
 
 pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<String, String> {
     let mut log = crate::applog::AddLog::for_task("crackproxy install");
+    log.step(format!("steam root: {}", steam_root.display()));
     let dir = stage_dir();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't create staging dir: {e}"))?;
 
-    progress(1, "Downloading installer files…");
+    progress(1, "Downloading and verifying the loader…");
     for f in &FILES {
         if let Err(e) = download_and_verify(f, &dir, &mut log) {
             log.step(format!("FAILED: {e}"));
@@ -120,29 +134,26 @@ pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<
     }
 
     progress(2, "Installing (this will briefly close and restart Steam)…");
-    let result = run_installer(&dir, "install", steam_root, &mut log);
+    let result = run_loader(&dir, "--install", &mut log);
     log.flush();
     let output = result?;
 
-    progress(3, "Done.");
     Ok(if output.is_empty() { "Crack Steam installed.".to_string() } else { output })
 }
 
-pub fn uninstall(steam_root: &Path) -> Result<String, String> {
+pub fn uninstall(_steam_root: &Path) -> Result<String, String> {
     let mut log = crate::applog::AddLog::for_task("crackproxy uninstall");
     let dir = stage_dir();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't create staging dir: {e}"))?;
 
-    for name in ["SLSInstaller.exe", "install.ps1"] {
-        if let Err(e) = download_and_verify(spec(name), &dir, &mut log) {
-            log.step(format!("FAILED: {e}"));
-            log.flush();
-            return Err(e);
-        }
+    if let Err(e) = download_and_verify(&FILES[0], &dir, &mut log) {
+        log.step(format!("FAILED: {e}"));
+        log.flush();
+        return Err(e);
     }
 
-    let result = run_installer(&dir, "uninstall", steam_root, &mut log);
+    let result = run_loader(&dir, "--uninstall", &mut log);
     log.flush();
     let output = result?;
     Ok(if output.is_empty() { "Crack Steam uninstalled.".to_string() } else { output })
