@@ -30,8 +30,8 @@ struct FileSpec {
 // sha256 computed directly off the actual release assets - update both the hash
 // and whatever changed on the release together, they're a pair.
 const FILES: [FileSpec; 3] = [
-    FileSpec { name: "SLSLoader.exe", sha256: "a15768d90866b1bf608966c780fe2f555cdb7dd56a4c8848fd9d2a81ed21cb9a" },
-    FileSpec { name: "SLSPayload.dll", sha256: "1c5b1091a3af0e357471307612149f6a3fee80feb5bbffa8fe611ca1754f8488" },
+    FileSpec { name: "SLSLoader.exe", sha256: "4a3db14b98c458473e8b081ae6d0967bda9536e995bcef76bc2913c5f517bcd7" },
+    FileSpec { name: "SLSPayload.dll", sha256: "0b6638eb32f688b8b8cebfedfd7d2dfa2fb2a60290a9425913e7d58d2761ca19" },
     FileSpec { name: "updates.yaml", sha256: "2edf5439298d785f85ed785893fa8d7a2a099476ba64fbd2a895882311c43a2a" },
 ];
 
