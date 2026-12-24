@@ -214,11 +214,26 @@ pub fn install_cracksteam(steam_root: &Path, mut progress: impl FnMut(u8, &str))
 
     progress(1, "Checking CrackSteam…");
     log.step(format!("GET {CRACKSTEAM_DLL_URL}"));
-    let bytes = crate::http::get(CRACKSTEAM_DLL_URL, 60, 64 * 1024 * 1024).map_err(|e| {
-        log.step(format!("download FAILED: {e}"));
-        log.flush();
-        format!("couldn't download CrackSteam: {e}")
-    })?;
+    // a ~30MB release asset behind GitHub's redirect to its CDN occasionally stalls WinHTTP's
+    // proxy-detection/handshake path well short of a real dead link (confirmed separately: a
+    // plain curl to the same URL completes in a few seconds) - one retry after a short pause
+    // clears a transient stall without masking a genuinely broken URL, which still fails twice.
+    let mut attempt = 0u32;
+    let bytes = loop {
+        attempt += 1;
+        match crate::http::get(CRACKSTEAM_DLL_URL, 120, 64 * 1024 * 1024) {
+            Ok(b) => break b,
+            Err(e) if attempt < 2 => {
+                log.step(format!("download attempt {attempt} failed, retrying: {e}"));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(e) => {
+                log.step(format!("download FAILED after {attempt} attempt(s): {e}"));
+                log.flush();
+                return Err(format!("couldn't download CrackSteam: {e}"));
+            }
+        }
+    };
     if bytes.len() < 500_000 {
         log.step(format!("download looked too small ({} bytes) - aborting before install", bytes.len()));
         log.flush();
