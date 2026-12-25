@@ -92,6 +92,9 @@ pub struct SteamBro {
     pub key_status: Option<Result<crate::tickets::KeyStatus, String>>,
     pub settings_open: bool,
     pub settings_fields: HashMap<String, String>,
+    pub settings_bools: HashMap<String, bool>,
+    pub settings_rows: HashMap<String, usize>,
+    pub cracksteam_installed: bool,
     pub steam_running: bool,
     pub active_steamid: Option<String>,
     pub local_accounts: Vec<steam_local::LocalAccount>,
@@ -173,6 +176,9 @@ impl SteamBro {
             key_status: None,
             settings_open: false,
             settings_fields: HashMap::new(),
+            settings_bools: HashMap::new(),
+            settings_rows: HashMap::new(),
+            cracksteam_installed: false,
             steam_running: false,
             active_steamid,
             local_accounts,
@@ -489,6 +495,10 @@ impl SteamBro {
         self.settings_open = true;
         self.menu_open = false;
         self.profile_menu_open = false;
+        self.settings_fields.clear();
+        self.settings_bools.clear();
+        self.settings_rows.clear();
+        self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
     }
 
     pub fn setting_field(&mut self, key: &'static str, default: &str) -> String {
@@ -498,17 +508,23 @@ impl SteamBro {
             .clone()
     }
 
-    pub fn setting_bool(&self, key: &'static str, default_yes: bool) -> bool {
-        match crate::paws_config::get_scalar(key) {
-            Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on"),
-            None => default_yes,
-        }
+    pub fn setting_bool(&mut self, key: &'static str, default_yes: bool) -> bool {
+        *self.settings_bools.entry(key.to_string()).or_insert_with(|| {
+            match crate::paws_config::get_scalar(key) {
+                Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on"),
+                None => default_yes,
+            }
+        })
     }
 
     pub fn toggle_setting_bool(&mut self, ctx: &mut Context, key: &'static str, default_yes: bool) {
-        let next = if self.setting_bool(key, default_yes) { "no" } else { "yes" };
+        let next_bool = !self.setting_bool(key, default_yes);
+        let next = if next_bool { "yes" } else { "no" };
         match crate::paws_config::set_scalar(key, next) {
-            Ok(_) => ctx.toast(Some(Icon::Check), format!("{key} set to {next}.")),
+            Ok(_) => {
+                self.settings_bools.insert(key.to_string(), next_bool);
+                ctx.toast(Some(Icon::Check), format!("{key} set to {next}."));
+            }
             Err(e) => ctx.toast(Some(Icon::Warning), e),
         }
     }
@@ -521,8 +537,10 @@ impl SteamBro {
         }
     }
 
-    pub fn setting_rows(&self, section: &'static str) -> usize {
-        crate::paws_config::count_section_rows(section)
+    pub fn setting_rows(&mut self, section: &'static str) -> usize {
+        *self.settings_rows
+            .entry(section.to_string())
+            .or_insert_with(|| crate::paws_config::count_section_rows(section))
     }
 
     pub fn remove_game(&mut self, ctx: &mut Context, appid: u64) {
@@ -902,6 +920,7 @@ impl SteamBro {
                     Err(e) => self.cracksteam_label = e.clone(),
                 }
                 self.cracksteam_result = Some(result);
+                self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
                 self.refresh_steam_status();
             }
             Event::CrackSteamUninstallFinished { result } => {
@@ -910,6 +929,7 @@ impl SteamBro {
                     Ok(msg) => ctx.toast(Some(Icon::Check), msg),
                     Err(e) => ctx.toast(Some(Icon::Warning), e),
                 }
+                self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
                 self.refresh_steam_status();
             }
             Event::ContentEncryptedFixed { result } => {

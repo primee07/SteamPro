@@ -93,7 +93,7 @@ pub fn settings_modal(app: &mut SteamBro, ctx: &mut Context) {
                 section_label(ui, "Crack Steam");
                 let row = ui.allocate(vec2(w, ROW_H + 6.0));
                 let r = rect(row.min.x, row.min.y + 3.0, w, ROW_H);
-                let installed = crate::crackproxy::is_installed(&app.steam_path());
+                let installed = app.cracksteam_installed;
                 let status_txt = if app.cracksteam_uninstalling {
                     "Uninstalling…"
                 } else if installed {

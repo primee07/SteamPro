@@ -1,52 +1,53 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_rc_exe() -> Option<PathBuf> {
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(kits)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    versions.sort();
-    versions
-        .into_iter()
-        .rev()
-        .map(|v| v.join("x64").join("rc.exe"))
-        .find(|p| p.is_file())
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=app.manifest");
-    println!("cargo:rerun-if-changed=app.rc");
-    println!("cargo:rerun-if-changed=app.ico");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("app.manifest");
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
-    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => {
+            println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
+            println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+        }
+        Ok("gnu") => {
+            let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+            let rc_path = out_dir.join("manifest.rc");
+            let obj_path = out_dir.join("manifest.o");
+            let manifest_escaped = manifest.display().to_string().replace('\\', "/");
+            std::fs::write(&rc_path, format!("1 24 \"{manifest_escaped}\"\n"))
+                .expect("failed to write manifest.rc");
 
-    let rc = find_rc_exe().expect("rc.exe not found under Windows Kits 10 bin");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let res = out_dir.join("app.res");
-    let rc_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("app.rc");
+            let windres = ["windres", "x86_64-w64-mingw32-windres"]
+                .into_iter()
+                .find(|bin| {
+                    Command::new(bin)
+                        .arg("--version")
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
+                .expect("windres not found in PATH");
 
-    let status = Command::new(&rc)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg("/nologo")
-        .arg(format!("/fo{}", res.display()))
-        .arg(&rc_src)
-        .status()
-        .expect("failed to run rc.exe");
-    assert!(status.success(), "rc.exe failed to compile app.rc");
+            let status = Command::new(windres)
+                .arg("-i")
+                .arg(&rc_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .arg("-O")
+                .arg("coff")
+                .status()
+                .expect("failed to run windres");
+            assert!(status.success(), "windres failed to compile manifest.rc");
 
-    println!("cargo:rustc-link-arg-bins={}", res.display());
+            println!("cargo:rustc-link-arg-bins={}", obj_path.display());
+        }
+        _ => {}
+    }
 }

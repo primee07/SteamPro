@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use rust_glass::headless::Headless;
 use rust_glass::input::Event;
 use rust_glass::prelude::*;
-use rust_glass::WindowIcon;
 
 use crate::app::{DetailState, ImageSlot, SteamBro};
 
@@ -51,20 +50,13 @@ fn main() {
         min_size: (980.0, 640.0),
         title_bar_follows_theme: false,
         title_bar_colors: None,
-        icon: Some(make_icon()),
+        icon: None,
         ..Options::default()
     };
     if let Err(e) = rust_glass::run(options, SteamBro::new()) {
         eprintln!("SteamBro failed to start: {e}");
         std::process::exit(1);
     }
-}
-
-
-fn make_icon() -> WindowIcon {
-    const ICON_PNG: &[u8] = include_bytes!("icon.png");
-    let data = crate::images::decode_and_resize(ICON_PNG, 64).expect("icon.png failed to decode");
-    WindowIcon { width: data.width, height: data.height, rgba: data.pixels }
 }
 
 

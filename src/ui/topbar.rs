@@ -733,26 +733,41 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     ui.painter().fill(screen, 0.0, Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.58 * pop));
     let mut close = scrim.clicked() && !app.cracksteam_busy;
 
+    let done = app.cracksteam_result.is_some();
+    let failed = matches!(app.cracksteam_result, Some(Err(_)));
+    let show_bar = app.cracksteam_busy || done;
+
+    let card_w = 440.0;
+    let body_text = if show_bar {
+        app.cracksteam_label.clone()
+    } else {
+        "Downloads and SHA256-verifies the Crack Steam installer, then runs it: closes Steam, installs the loader, and starts Steam back up.".to_string()
+    };
+    let head_text = if failed { "Something went wrong" } else if done { "CrackSteam is now finally added" } else { "Replace the Steam loader" };
+    let title_l = ui.layout_text("Apply CrackSteam", &TextStyle::new(14.0).weight(Weight::Bold));
+    let badge_text = if failed { "FAILED" } else if done { "DONE" } else if app.cracksteam_busy { "WORKING" } else { "READY" };
+    let badge_l = ui.layout_text(badge_text, &TextStyle::new(9.0).weight(Weight::Bold));
+    let head_l = ui.layout_text(head_text, &TextStyle::new(17.0).weight(Weight::Bold).wrap(card_w - 86.0));
+    let msg_wrap_w = card_w - 40.0 - 46.0 - 20.0;
+    let msg_measure = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap(msg_wrap_w));
+
+    let bar_reserve = if show_bar { 24.0 } else { 12.0 };
+    let desired_box_h = 14.0 + head_l.size.y + 8.0 + msg_measure.size.y + bar_reserve;
+    let max_card_h = (screen.height() - 80.0).max(224.0).min(460.0);
+    let card_h = (desired_box_h + 122.0).clamp(224.0, max_card_h);
+
     let card_r = {
-        let base = Rect::from_center_size(screen.center(), vec2(440.0, 224.0));
+        let base = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
         Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
     };
     let _ = ui.glass(Id::new("csm-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
     let _ = ui.interact(ui.make_id("csm-block"), card_r, Sense::Hover);
 
-    let done = app.cracksteam_result.is_some();
-    let failed = matches!(app.cracksteam_result, Some(Err(_)));
-    let title_l = ui.layout_text("Apply CrackSteam", &TextStyle::new(14.0).weight(Weight::Bold));
-    let badge_text = if failed { "FAILED" } else if done { "DONE" } else if app.cracksteam_busy { "WORKING" } else { "READY" };
-    let badge_l = ui.layout_text(badge_text, &TextStyle::new(9.0).weight(Weight::Bold));
-    let head_text = if failed { "Something went wrong" } else if done { "CrackSteam is now finally added" } else { "Replace the Steam loader" };
-    let head_l = ui.layout_text(head_text, &TextStyle::new(17.0).weight(Weight::Bold).wrap(card_r.width() - 86.0));
-    let body_text = if app.cracksteam_busy || done {
-        app.cracksteam_label.clone()
-    } else {
-        "Downloads and SHA256-verifies the Crack Steam installer, then runs it: closes Steam, installs the loader, and starts Steam back up.".to_string()
-    };
-    let msg_l = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap(card_r.width() - 80.0));
+    let box_r = rect(card_r.min.x + 20.0, card_r.min.y + 62.0, card_r.width() - 40.0, card_r.height() - 122.0);
+    let tx = box_r.min.x + 46.0;
+    let log_top = box_r.min.y + 14.0 + head_l.size.y + 8.0;
+    let log_bottom = box_r.max.y - bar_reserve;
+    let log_r = rect(tx, log_top, (box_r.max.x - 12.0 - tx).max(10.0), (log_bottom - log_top).max(10.0));
 
     let badge_color = if failed { theme::DANGER } else { theme::ACCENT_BRIGHT };
     {
@@ -785,15 +800,12 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
 
         p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
 
-        let box_r = rect(card_r.min.x + 20.0, card_r.min.y + 62.0, card_r.width() - 40.0, 102.0);
         p.fill(box_r, Corner::Radius(9.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.80));
         p.stroke(box_r.shrink(0.5), Corner::Radius(9.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
         p.icon(vec2(box_r.min.x + 22.0, box_r.min.y + 24.0), 22.0, Icon::Flash, badge_color);
-        let tx = box_r.min.x + 46.0;
         p.text(vec2(tx, box_r.min.y + 14.0), &head_l, if failed { theme::DANGER } else { theme::ACCENT_BRIGHT });
-        p.text(vec2(tx, box_r.min.y + 14.0 + head_l.size.y + 8.0), &msg_l, theme::TEXT_DIM);
 
-        if app.cracksteam_busy || done {
+        if show_bar {
             let bar_r = rect(box_r.min.x + 20.0, box_r.max.y - 16.0, box_r.width() - 40.0, 6.0);
             let total = net::CRACKSTEAM_TOTAL_STEPS as f32;
             let frac = (app.cracksteam_step as f32 / total).clamp(0.0, 1.0);
@@ -804,6 +816,20 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
             }
         }
     }
+
+    ui.in_rect(Id::new("csm-log-body"), log_r, |ui| {
+        ScrollArea::new()
+            .id("csm-log-scroll")
+            .insets(0.0, 0.0)
+            .bar_inset(0.0)
+            .show(ui, |ui| {
+                let l = ui.layout_text(&body_text, &TextStyle::new(12.0).wrap((ui.available_width() - 8.0).max(10.0)));
+                let r = ui.allocate(vec2(ui.available_width(), l.size.y));
+                let mut p = ui.painter();
+                p.opacity = pop;
+                p.text(r.min, &l, theme::TEXT_DIM);
+            });
+    });
 
     let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
     if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() && !app.cracksteam_busy {
