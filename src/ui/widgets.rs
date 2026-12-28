@@ -1,3 +1,4 @@
+use std::time::Duration;
 
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
@@ -6,6 +7,26 @@ use rust_glass::prelude::*;
 
 use crate::app::Img;
 use crate::theme;
+
+pub fn snappy() -> Tuning {
+    Tuning::new(0.24, 0.86)
+}
+
+pub fn silky() -> Tuning {
+    Tuning::new(0.42, 0.92)
+}
+
+pub fn fade_in(ui: &mut Ui, id: Id, tuning: Tuning) -> f32 {
+    let key = id.with("fade-init");
+    let started = ui.ctx.try_get::<bool>(key).unwrap_or(false);
+    if !started {
+        ui.ctx.set(key, true);
+        ui.ctx.request_repaint();
+        ui.ctx.animate(id.with("fade-val"), 0.0, tuning)
+    } else {
+        ui.ctx.animate(id.with("fade-val"), 1.0, tuning)
+    }
+}
 
 pub fn truncate(ctx: &mut Context, text: &str, size: f32, weight: Weight, max_w: f32) -> String {
     if max_w <= 4.0 {
@@ -64,37 +85,95 @@ pub fn paint_art(p: &mut Painter, rect: Rect, corner: Corner, img: Option<Img>, 
         match img {
             Some(i) => {
                 let uv = theme::cover_uv_px(i.w, i.h, rect.width(), rect.height());
-                p.image(rect, corner, i.id, uv, Color::WHITE);
+                p.image(rect, Corner::Radius(0.0), i.id, uv, Color::WHITE);
             }
-            None => paint_placeholder(p, rect, seed),
+            None => paint_placeholder(p, rect, seed, None),
         }
     });
 }
 
-fn paint_placeholder(p: &mut Painter, rect: Rect, seed: u64) {
-    let t = (seed % 997) as f32 / 997.0;
-    let c0 = Color::rgb(0.055 + 0.025 * t, 0.075 + 0.03 * t, 0.13 + 0.05 * t);
-    let c1 = Color::rgb(0.031, 0.039, 0.063);
-    p.gradient(rect, 0.0, c0, c1, vec2(1.0, 1.0));
-    p.gradient(
-        Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() * 0.50)),
-        0.0,
-        Color::white(0.04),
-        Color::white(0.0),
-        vec2(0.0, 1.0),
+#[allow(clippy::too_many_arguments)]
+pub fn paint_art_smooth(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    r: Rect,
+    corner: Corner,
+    img: Option<Img>,
+    seed: u64,
+    zoom: f32,
+    opacity: f32,
+) {
+    paint_art_clipped(ui, id_salt, r, r, corner, img, seed, zoom, Vec2::ZERO, opacity);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_art_clipped(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    mask_rect: Rect,
+    art_rect: Rect,
+    corner: Corner,
+    img: Option<Img>,
+    seed: u64,
+    zoom: f32,
+    pan: Vec2,
+    opacity: f32,
+) {
+    let id = ui.make_id(id_salt);
+    let valid = img.filter(|i| i.w > 0 && i.h > 0);
+    let fade = ui.ctx.animate(
+        id.with("img-fade"),
+        if valid.is_some() { 1.0 } else { 0.0 },
+        silky(),
     );
+    let shimmer = if valid.is_none() {
+        ui.ctx.request_repaint_after(Duration::from_millis(24));
+        Some((((ui.ctx.time * 0.85 + (seed % 97) as f64 * 0.017) % 1.8) - 0.4) as f32)
+    } else {
+        None
+    };
+
+    let mut p = ui.painter();
+    p.opacity = opacity;
+    let mask = p.add_mask(mask_rect, corner, false, Feather::default());
+    p.with_mask(mask, |p| {
+        if fade < 0.995 {
+            paint_placeholder(p, art_rect, seed, shimmer);
+        }
+        if let Some(i) = valid {
+            let draw_r = Rect::from_center_size(art_rect.center() + pan, art_rect.size() * zoom);
+            let uv = theme::cover_uv_px(i.w, i.h, draw_r.width(), draw_r.height());
+            p.image(draw_r, Corner::Radius(0.0), i.id, uv, Color::white(fade));
+        }
+    });
+}
+
+fn paint_placeholder(p: &mut Painter, r: Rect, seed: u64, shimmer: Option<f32>) {
+    let t = (seed % 997) as f32 / 997.0;
+    let base = 0.045 + 0.018 * t;
+    let c0 = Color::rgb(base, base, base + 0.006);
+    let c1 = Color::rgb(0.020, 0.020, 0.024);
+    p.gradient(r, 0.0, c0, c1, vec2(1.0, 1.0));
+    if let Some(phase) = shimmer {
+        let band_w = (r.width() * 0.44).max(70.0);
+        let cx = r.min.x + phase * r.width();
+        let left_r = rect(cx - band_w * 0.5, r.min.y, band_w * 0.5, r.height());
+        let right_r = rect(cx, r.min.y, band_w * 0.5, r.height());
+        p.gradient(left_r, 0.0, Color::white(0.0), Color::white(0.055), vec2(1.0, 0.25));
+        p.gradient(right_r, 0.0, Color::white(0.055), Color::white(0.0), vec2(1.0, 0.25));
+    }
 }
 
 pub fn paint_logo(p: &mut Painter, r: Rect) {
     let rad = r.width() * 0.28;
-    p.shadow(r, rad, r.width() * 0.36, theme::ACCENT_DEEP.alpha(0.45));
-    p.gradient(r, rad, theme::ACCENT_BRIGHT, theme::ACCENT_DEEP, vec2(0.25, 1.0));
+    p.shadow(r, rad, r.width() * 0.36, Color::rgba(0.0, 0.0, 0.0, 0.65));
+    p.gradient(r, rad, Color::hex(0x27272E), Color::hex(0x111115), vec2(0.25, 1.0));
     p.fill(
-        rect(r.min.x + rad * 0.7, r.min.y + 1.5, r.width() - rad * 1.4, 1.3),
-        Corner::Radius(0.65),
-        Color::white(0.55),
+        rect(r.min.x + rad * 0.7, r.min.y + 1.4, r.width() - rad * 1.4, 1.2),
+        Corner::Radius(0.6),
+        Color::white(0.32),
     );
-    p.stroke(r, rad, 0.9, theme::ACCENT_BRIGHT.alpha(0.65));
+    p.stroke(r.shrink(0.45), rad, 0.9, Color::white(0.26));
     p.icon(r.center(), r.width() * 0.52, Icon::Flash, Color::WHITE);
 }
 
@@ -129,10 +208,14 @@ pub fn glass_button(
     let hov = ui.ctx.animate(
         id.with("h"),
         if enabled && resp.hovered { 1.0 } else { 0.0 },
-        Tuning::SMOOTH,
+        snappy(),
     );
-    let down = enabled && resp.held;
-    let scale = 1.0 + (if down { 0.01 } else { 0.035 }) * hov;
+    let press = ui.ctx.animate(
+        id.with("p"),
+        if enabled && resp.held { 1.0 } else { 0.0 },
+        Tuning::PRESS,
+    );
+    let scale = 1.0 + 0.022 * hov - 0.036 * press;
     let r = Rect::from_center_size(r.center(), r.size() * scale);
 
     let corner = match variant {
@@ -144,73 +227,79 @@ pub fn glass_button(
     if use_glass {
         let mut mat = theme::CONTROL;
         mat.shadow = match variant {
-            BtnVariant::Primary => 0.30,
-            BtnVariant::Circle => 0.28,
-            _ => 0.14,
+            BtnVariant::Primary => 0.34 + 0.14 * hov - 0.12 * press,
+            BtnVariant::Circle => 0.30 + 0.12 * hov - 0.10 * press,
+            _ => 0.18 + 0.10 * hov - 0.08 * press,
         };
+        mat.shadow_y = 6.0 + 4.0 * hov - 3.0 * press;
         mat.tint = Some(match variant {
-            BtnVariant::Primary => Color::rgba(0.071, 0.059, 0.031, 0.80),
-            BtnVariant::Success => Color::rgba(0.043, 0.260, 0.190, 0.65),
-            BtnVariant::DangerGhost => Color::rgba(0.090, 0.043, 0.039, 0.65),
-            BtnVariant::Circle => Color::rgba(0.031, 0.043, 0.071, 0.80),
-            _ => Color::rgba(0.055, 0.071, 0.114, 0.70),
+            BtnVariant::Primary => Color::rgba(0.14, 0.14, 0.16, 0.85),
+            BtnVariant::Success => Color::rgba(0.04, 0.22, 0.13, 0.72),
+            BtnVariant::DangerGhost => Color::rgba(0.14, 0.04, 0.04, 0.74),
+            BtnVariant::Circle => Color::rgba(0.04, 0.04, 0.05, 0.86),
+            _ => Color::rgba(0.05, 0.05, 0.06, 0.78),
         });
         let _ = ui.glass(id.with("g"), r, corner, mat, false);
     }
 
     let (c1, c2, rim, sheen, txt_c) = if !enabled {
         (
-            Color::rgba(30.0 / 255.0, 41.0 / 255.0, 59.0 / 255.0, 0.55),
-            Color::rgba(20.0 / 255.0, 29.0 / 255.0, 46.0 / 255.0, 0.55),
-            Color::rgba(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.20),
-            Color::white(0.06),
+            Color::rgba(0.11, 0.11, 0.13, 0.55),
+            Color::rgba(0.07, 0.07, 0.09, 0.55),
+            Color::rgba(1.0, 1.0, 1.0, 0.10),
+            Color::white(0.04),
             theme::TEXT_DIM,
         )
     } else {
         match variant {
             BtnVariant::Primary => {
-                let c1 = theme::ACCENT_DEEP.alpha(0.88).lerp(theme::ACCENT.alpha(0.94), hov);
-                let c2 = theme::ACCENT_DEEP.alpha(0.78).lerp(theme::ACCENT_DEEP.alpha(0.95), hov);
-                let rim = theme::ACCENT.alpha(0.61).lerp(theme::ACCENT_BRIGHT.alpha(0.84), hov);
-                (c1, c2, rim, theme::ACCENT.alpha(0.22), Color::hex(0x1A1508))
+                let c1 = Color::hex(0xEFEFF2).lerp(Color::WHITE, hov);
+                let c2 = Color::hex(0xD4D4DA).lerp(Color::hex(0xEFEFF2), hov);
+                let rim = Color::white(0.75 + 0.25 * hov);
+                (c1, c2, rim, Color::white(0.55), Color::hex(0x09090B))
             }
             BtnVariant::Success => {
-                let c1 = theme::SALE.alpha(0.17 + 0.08 * hov);
-                let c2 = theme::SALE.alpha(0.13 + 0.06 * hov);
-                let rim = theme::SALE_BRIGHT.alpha(0.53 + 0.22 * hov);
-                (c1, c2, rim, theme::SALE_SOFT.alpha(0.17), theme::SALE_SOFT)
+                let c1 = theme::SALE.alpha(0.20 + 0.10 * hov);
+                let c2 = theme::SALE.alpha(0.14 + 0.07 * hov);
+                let rim = theme::SALE_BRIGHT.alpha(0.55 + 0.25 * hov);
+                (c1, c2, rim, theme::SALE_SOFT.alpha(0.20 + 0.08 * hov), theme::SALE_SOFT)
             }
             BtnVariant::DangerGhost => {
-                let c1 = theme::DANGER.alpha(0.09 + 0.11 * hov);
-                let c2 = theme::DANGER_DEEP.alpha(0.07 + 0.08 * hov);
-                let rim = theme::DANGER_BRIGHT.alpha(0.30 + 0.32 * hov);
-                (c1, c2, rim, theme::DANGER_SOFT.alpha(0.10), theme::DANGER_SOFT)
+                let c1 = theme::DANGER.alpha(0.12 + 0.14 * hov);
+                let c2 = theme::DANGER_DEEP.alpha(0.08 + 0.10 * hov);
+                let rim = theme::DANGER_BRIGHT.alpha(0.34 + 0.38 * hov);
+                (c1, c2, rim, theme::DANGER_SOFT.alpha(0.10 + 0.08 * hov), theme::DANGER_SOFT)
             }
             BtnVariant::SearchSubmit => {
-                let c1 = theme::ACCENT.alpha(0.11 + 0.09 * hov);
-                let c2 = theme::ACCENT_DEEP.alpha(0.09 + 0.08 * hov);
-                let rim = theme::ACCENT.alpha(0.34 + 0.25 * hov);
-                (c1, c2, rim, theme::ACCENT.alpha(0.11), theme::ACCENT_BRIGHT)
+                let c1 = Color::white(0.10 + 0.08 * hov);
+                let c2 = Color::white(0.06 + 0.06 * hov);
+                let rim = Color::white(0.22 + 0.24 * hov);
+                (c1, c2, rim, Color::white(0.14 + 0.08 * hov), theme::TEXT_WHITE)
             }
             BtnVariant::Circle => {
-                let c1 = Color::rgba(0.031, 0.043, 0.071, 0.74).lerp(Color::rgba(0.059, 0.090, 0.165, 0.92), hov);
-                let c2 = Color::rgba(0.024, 0.031, 0.055, 0.74).lerp(Color::rgba(0.047, 0.071, 0.125, 0.92), hov);
-                let rim = Color::rgba(1.0, 1.0, 1.0, 0.23).lerp(theme::ACCENT.alpha(0.78), hov);
-                let tc = theme::TEXT_SOFT.lerp(theme::ACCENT, hov);
+                let c1 = Color::rgba(0.05, 0.05, 0.06, 0.84)
+                    .lerp(Color::rgba(0.13, 0.13, 0.15, 0.96), hov);
+                let c2 = Color::rgba(0.03, 0.03, 0.04, 0.86)
+                    .lerp(Color::rgba(0.09, 0.09, 0.11, 0.96), hov);
+                let rim = Color::white(0.18 + 0.28 * hov);
+                let tc = theme::TEXT_SOFT.lerp(theme::TEXT_WHITE, hov);
                 (c1, c2, rim, Color::white(0.14), tc)
             }
             BtnVariant::UtilIcon => {
-                let c1 = Color::white(0.09 * hov);
-                let c2 = Color::white(0.06 * hov);
-                let rim = Color::white(0.16 * hov);
-                let tc = theme::TEXT_DIM.lerp(theme::TEXT, hov);
+                let c1 = Color::white(0.10 * hov + 0.05 * press);
+                let c2 = Color::white(0.06 * hov + 0.04 * press);
+                let rim = Color::white(0.18 * hov);
+                let tc = theme::TEXT_DIM.lerp(theme::TEXT_WHITE, hov);
                 (c1, c2, rim, Color::TRANSPARENT, tc)
             }
             BtnVariant::Ghost => {
-                let c1 = Color::rgba(0.059, 0.078, 0.125, 0.68).lerp(Color::rgba(0.125, 0.157, 0.235, 0.88), hov);
-                let c2 = Color::rgba(0.039, 0.055, 0.090, 0.74).lerp(Color::rgba(0.078, 0.098, 0.157, 0.90), hov);
-                let rim = Color::rgba(1.0, 1.0, 1.0, 0.13).lerp(theme::ACCENT.alpha(0.50), hov);
-                (c1, c2, rim, Color::white(0.07), theme::TEXT_SOFT)
+                let c1 = Color::rgba(0.08, 0.08, 0.095, 0.78)
+                    .lerp(Color::rgba(0.15, 0.15, 0.175, 0.94), hov);
+                let c2 = Color::rgba(0.05, 0.05, 0.062, 0.84)
+                    .lerp(Color::rgba(0.10, 0.10, 0.12, 0.94), hov);
+                let rim = Color::white(0.13 + 0.20 * hov);
+                let tc = theme::TEXT_SOFT.lerp(theme::TEXT_WHITE, hov);
+                (c1, c2, rim, Color::white(0.09 + 0.06 * hov), tc)
             }
         }
     };
@@ -229,7 +318,7 @@ pub fn glass_button(
     let mut p = ui.painter();
     let box_r = r.shrink(0.5);
     if c1.a > 0.0 || c2.a > 0.0 {
-        p.gradient(box_r, corner, c1, c2, vec2(1.0, 1.0));
+        p.gradient(box_r, corner, c1, c2, vec2(0.15, 1.0));
     }
     if sheen.a > 0.0 && r.width() > 20.0 {
         let inset = radius.min(r.height() * 0.45) * 0.7;
@@ -243,7 +332,7 @@ pub fn glass_button(
         p.stroke(box_r, corner, 1.0, rim);
     }
 
-    let y_off = if down { 1.0 } else { 0.0 };
+    let y_off = 0.8 * press;
     let ic_sz = match variant {
         BtnVariant::Circle => 16.0,
         BtnVariant::UtilIcon => 13.0,
@@ -279,17 +368,27 @@ pub fn enlarge_button(ui: &mut Ui, id_salt: impl std::hash::Hash, r: Rect, toolt
     if resp.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    let hov = ui.ctx.animate(id.with("h"), if resp.hovered { 1.0 } else { 0.0 }, Tuning::SMOOTH);
+    let hov = ui.ctx.animate(id.with("h"), if resp.hovered { 1.0 } else { 0.0 }, snappy());
+    let press = ui.ctx.animate(id.with("p"), if resp.held { 1.0 } else { 0.0 }, Tuning::PRESS);
+    let scale = 1.0 + 0.06 * hov - 0.08 * press;
+    let r = Rect::from_center_size(r.center(), r.size() * scale);
+
     let corner = Corner::Radius(7.0);
     let mut mat = theme::CONTROL;
-    mat.shadow = 0.25;
-    mat.tint = Some(Color::rgba(0.031, 0.043, 0.071, 0.76));
+    mat.shadow = 0.28 + 0.12 * hov;
+    mat.tint = Some(Color::rgba(0.04, 0.04, 0.05, 0.84));
     let _ = ui.glass(id.with("g"), r, corner, mat, false);
+
     let mut p = ui.painter();
-    let bg = Color::rgba(0.031, 0.043, 0.071, 0.72).lerp(Color::rgba(0.059, 0.090, 0.165, 0.92), hov);
-    let rim = Color::rgba(1.0, 1.0, 1.0, 0.23).lerp(theme::ACCENT.alpha(0.78), hov);
-    let ic = Color::hex(0xE2E8F0).lerp(theme::ACCENT, hov);
+    let bg = Color::rgba(0.04, 0.04, 0.05, 0.80).lerp(Color::rgba(0.12, 0.12, 0.14, 0.96), hov);
+    let rim = Color::white(0.20 + 0.30 * hov);
+    let ic = theme::TEXT_SOFT.lerp(Color::WHITE, hov);
     p.fill(r.shrink(0.5), corner, bg);
+    p.fill(
+        rect(r.min.x + 5.0, r.min.y + 1.2, (r.width() - 10.0).max(0.0), 1.0),
+        Corner::Radius(0.5),
+        Color::white(0.12 + 0.12 * hov),
+    );
     p.stroke(r.shrink(0.5), corner, 1.0, rim);
     paint_enlarge_icon(&mut p, r.center(), r.width().min(r.height()) * 0.62, ic);
     resp
@@ -333,13 +432,19 @@ pub fn glass_box<R>(ui: &mut Ui, pad: f32, radius: f32, f: impl FnOnce(&mut Ui) 
         let r = Rect::from_min_size(start, vec2(w, h));
         let _ = ui.glass(key.with("surface"), r, Corner::Radius(radius), theme::CARD_GLASS, false);
         let mut p = ui.painter();
-        p.gradient(r, Corner::Radius(radius), theme::GRAPHITE_2.alpha(0.55), theme::GRAPHITE_1.alpha(0.62), vec2(0.0, 1.0));
+        p.gradient(
+            r,
+            Corner::Radius(radius),
+            theme::GRAPHITE_2.alpha(0.72),
+            theme::GRAPHITE_1.alpha(0.82),
+            vec2(0.0, 1.0),
+        );
         p.fill(
             rect(r.min.x + radius, r.min.y + 1.2, (r.width() - radius * 2.0).max(0.0), 1.0),
             Corner::Radius(0.5),
-            Color::white(0.08),
+            Color::white(0.10),
         );
-        p.stroke(r.shrink(0.5), Corner::Radius(radius), 1.0, theme::HAIRLINE);
+        p.stroke(r.shrink(0.5), Corner::Radius(radius), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
     }
     let inner = Rect::from_min_size(start + vec2(pad, pad), vec2((w - pad * 2.0).max(1.0), inner_h));
     let (out, used) = ui.in_rect_sized(key.with("body"), inner, f);
@@ -395,10 +500,14 @@ pub fn stagger_appear(ui: &mut Ui, id: Id, index: usize) -> f32 {
             ui.ctx.time
         }
     };
-    let delay = (index.min(10) as f32) * 0.035;
+    let delay = (index.min(12) as f32) * 0.030;
     let elapsed = (ui.ctx.time - seen_at) as f32;
+    if elapsed < delay {
+        let wait_ms = ((delay - elapsed) * 1000.0).ceil().clamp(8.0, 35.0) as u64;
+        ui.ctx.request_repaint_after(Duration::from_millis(wait_ms));
+    }
     let target = if elapsed >= delay { 1.0 } else { 0.0 };
-    ui.ctx.animate(id.with("stagger-appear"), target, Tuning::SMOOTH)
+    ui.ctx.animate(id.with("stagger-appear"), target, silky())
 }
 
 pub fn paint_seal(ui: &mut Ui, id_salt: impl std::hash::Hash, center: Vec2, diameter: f32) {
@@ -406,9 +515,10 @@ pub fn paint_seal(ui: &mut Ui, id_salt: impl std::hash::Hash, center: Vec2, diam
     let id = ui.make_id(id_salt);
     let _ = ui.glass(id.with("seal"), r, Corner::Capsule, theme::SEAL, false);
     let mut p = ui.painter();
-    p.fill(r, Corner::Capsule, theme::ACCENT.alpha(0.30));
-    p.stroke(r.shrink(0.5), Corner::Capsule, 1.2, theme::ACCENT_BRIGHT.alpha(0.85));
-    p.icon(center, diameter * 0.48, Icon::Check, theme::ACCENT_BRIGHT);
+    p.shadow(r, Corner::Capsule, 10.0, Color::rgba(0.0, 0.0, 0.0, 0.55));
+    p.gradient(r, Corner::Capsule, Color::rgba(0.18, 0.18, 0.20, 0.90), Color::rgba(0.08, 0.08, 0.10, 0.92), vec2(0.2, 1.0));
+    p.stroke(r.shrink(0.5), Corner::Capsule, 1.2, Color::white(0.75));
+    p.icon(center, diameter * 0.48, Icon::Check, Color::WHITE);
 }
 
 pub fn hairline(ui: &mut Ui, width: f32, alpha: f32) {

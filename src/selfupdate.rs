@@ -24,7 +24,14 @@ pub struct AvailableUpdate {
 fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
     let s = tag.trim().trim_start_matches(['v', 'V']);
     let mut parts = s.split('.').map(|p| p.trim().parse::<u32>().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??))
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let patch = match parts.next() {
+        Some(Some(p)) => p,
+        Some(None) => return None,
+        None => 0,
+    };
+    Some((major, minor, patch))
 }
 
 fn is_newer(candidate: &str, current: &str) -> bool {
@@ -37,7 +44,7 @@ fn is_newer(candidate: &str, current: &str) -> bool {
 /// Read-only: hits the GitHub API once and reports whether a newer SteamBro.exe
 /// is available, without downloading anything.
 pub fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
-    let bytes = crate::http::get_with_headers(RELEASES_API, "SteamBro/1.0.7", &[("Accept", "application/vnd.github+json")], 20, 2 * 1024 * 1024)?;
+    let bytes = crate::http::get_with_headers(RELEASES_API, "SteamBro/1.1", &[("Accept", "application/vnd.github+json")], 20, 2 * 1024 * 1024)?;
     let text = String::from_utf8(bytes).map_err(|_| "bad response encoding".to_string())?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| "bad response body".to_string())?;
 

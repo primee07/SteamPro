@@ -85,7 +85,7 @@ pub fn extract_appid_from_query(raw: &str) -> Option<u64> {
     None
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
         match b {

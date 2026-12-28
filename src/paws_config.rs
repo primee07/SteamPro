@@ -471,6 +471,117 @@ pub fn count_section_rows(section: &str) -> usize {
     lines[header + 1..end].iter().filter(|l| !l.trim().is_empty()).count()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeAppIdEntry {
+    pub app_id: u64,
+    pub fake_app_id: u64,
+    pub comment: Option<String>,
+}
+
+fn parse_fake_app_ids_from_lines(lines: &[String]) -> Vec<FakeAppIdEntry> {
+    let Some(header) = section_header_index(lines, "FakeAppIds") else {
+        return Vec::new();
+    };
+    let end = block_end(lines, header);
+    let mut entries = Vec::new();
+    for line in &lines[header + 1..end] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (body, inline_comment) = match trimmed.split_once('#') {
+            Some((b, c)) => (b.trim(), Some(c.trim().to_string()).filter(|s| !s.is_empty())),
+            None => (trimmed, None),
+        };
+        let Some((k, v)) = body.split_once(':') else {
+            continue;
+        };
+        let Ok(app_id) = k.trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(fake_app_id) = unquote_scalar(v.trim()).parse::<u64>() else {
+            continue;
+        };
+        let comment = inline_comment.or_else(|| resolved_name(lines, app_id));
+        entries.push(FakeAppIdEntry {
+            app_id,
+            fake_app_id,
+            comment,
+        });
+    }
+    entries
+}
+
+fn set_fake_app_id_in_lines(
+    lines: &mut Vec<String>,
+    app_id: u64,
+    fake_app_id: u64,
+    comment: Option<&str>,
+) -> bool {
+    let existing_comment = section_header_index(lines, "FakeAppIds").and_then(|header| {
+        let end = block_end(lines, header);
+        let needle = format!("{app_id}:");
+        lines[header + 1..end].iter().find_map(|l| {
+            if !l.trim_start().starts_with(&needle) {
+                return None;
+            }
+            l.split_once('#')
+                .map(|(_, c)| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+        })
+    });
+    let final_comment = comment
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_string())
+        .or(existing_comment);
+    let rendered = match final_comment {
+        Some(c) => format!("{fake_app_id} # {c}"),
+        None => fake_app_id.to_string(),
+    };
+    ensure_map_entry(lines, "FakeAppIds", app_id, &rendered)
+}
+
+fn remove_fake_app_id_in_lines(lines: &mut Vec<String>, app_id: u64) -> bool {
+    remove_id_from_list(lines, "FakeAppIds", app_id) > 0
+}
+
+/// Lists all `FakeAppIds` mappings (`app_id: fake_app_id`) from `config.yaml`, resolving known
+/// game names from `AppIds`/`AdditionalApps`/`AdditionalPackageApps` when a row has no inline
+/// comment.
+pub fn list_fake_app_ids() -> Vec<FakeAppIdEntry> {
+    let Some(path) = find_config_path() else { return Vec::new() };
+    let Ok(lines) = read_lines(&path) else { return Vec::new() };
+    parse_fake_app_ids_from_lines(&lines)
+}
+
+/// Adds or updates a `FakeAppIds` mapping in `config.yaml`, matching SLSsteam's map syntax
+/// (`  <app_id>: <fake_app_id>` with optional `# <comment>`).
+pub fn set_fake_app_id(
+    app_id: u64,
+    fake_app_id: u64,
+    comment: Option<&str>,
+) -> Result<bool, String> {
+    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+    let changed = set_fake_app_id_in_lines(&mut lines, app_id, fake_app_id, comment);
+    if changed {
+        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    }
+    Ok(changed)
+}
+
+/// Removes a `FakeAppIds` entry by `app_id` from `config.yaml`.
+pub fn remove_fake_app_id(app_id: u64) -> Result<bool, String> {
+    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
+    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+    let removed = remove_fake_app_id_in_lines(&mut lines, app_id);
+    if removed {
+        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    }
+    Ok(removed)
+}
+
 /// Reads a single top-level scalar field (`FakeWalletBalance`, `SafeMode`, ...) straight out of
 /// config.yaml, unquoting it the same way paws' own YAML reader would.
 pub fn get_scalar(key: &str) -> Option<String> {
@@ -1030,6 +1141,201 @@ pub fn has_game_native(appid: u64) -> Option<bool> {
     Some(false)
 }
 
+#[derive(Clone, Debug)]
+pub struct LibraryGame {
+    pub appid: u64,
+    pub name: String,
+    pub in_config: bool,
+    pub installed: bool,
+    pub size_on_disk: u64,
+    pub last_updated: u64,
+    pub hero_url: String,
+    pub poster_url: String,
+    pub header_url: String,
+}
+
+impl LibraryGame {
+    fn new(appid: u64, name: String) -> Self {
+        let base = format!("{}/{appid}", crate::steam::CDN);
+        Self {
+            appid,
+            name,
+            in_config: false,
+            installed: false,
+            size_on_disk: 0,
+            last_updated: 0,
+            hero_url: format!("{base}/library_hero.jpg"),
+            poster_url: format!("{base}/library_600x900.jpg"),
+            header_url: format!("{base}/header.jpg"),
+        }
+    }
+}
+
+pub fn format_disk_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "—".to_string();
+    }
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.0} MB")
+    }
+}
+
+fn parse_acf_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(&needle) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
+fn collect_library_dirs(steam_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let main_apps = steam_root.join("steamapps");
+    if main_apps.is_dir() {
+        dirs.push(main_apps.clone());
+    }
+    let vdf_path = main_apps.join("libraryfolders.vdf");
+    if let Ok(text) = fs::read_to_string(&vdf_path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('"') {
+                    if let Some(end) = rest.find('"') {
+                        let raw = rest[..end].replace("\\\\", "\\");
+                        let apps_dir = PathBuf::from(raw).join("steamapps");
+                        if apps_dir.is_dir() && !dirs.iter().any(|d| d == &apps_dir) {
+                            dirs.push(apps_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Loads the merged local Steam library: games listed in `config.yaml`
+/// (`AdditionalApps`/`AdditionalPackageApps`) and games installed on disk
+/// (`steamapps/appmanifest_*.acf` across all `libraryfolders.vdf` paths).
+pub fn load_library(steam_root: &Path) -> Vec<LibraryGame> {
+    let mut map: BTreeMap<u64, LibraryGame> = BTreeMap::new();
+
+    if let Some(path) = find_config_path() {
+        if let Ok(lines) = read_lines(&path) {
+            for section in ["AdditionalApps", "AdditionalPackageApps"] {
+                let Some(header) = section_header_index(&lines, section) else {
+                    continue;
+                };
+                let end = block_end(&lines, header);
+                for l in &lines[header + 1..end] {
+                    let Some(rest) = l.trim_start().strip_prefix('-') else {
+                        continue;
+                    };
+                    let mut parts = rest.splitn(2, '#');
+                    let id_str = parts.next().unwrap_or("").trim();
+                    let Ok(appid) = id_str.parse::<u64>() else {
+                        continue;
+                    };
+                    if appid == 0 {
+                        continue;
+                    }
+                    let comment = parts.next().map(str::trim).unwrap_or("");
+                    let name = if !comment.is_empty() {
+                        comment.to_string()
+                    } else {
+                        format!("App {appid}")
+                    };
+                    let entry = map.entry(appid).or_insert_with(|| LibraryGame::new(appid, name.clone()));
+                    entry.in_config = true;
+                    if entry.name.starts_with("App ") && !comment.is_empty() {
+                        entry.name = name;
+                    }
+                }
+            }
+        }
+    }
+
+    for apps_dir in collect_library_dirs(steam_root) {
+        let Ok(rd) = fs::read_dir(&apps_dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let fname = item.file_name();
+            let fname_s = fname.to_string_lossy();
+            if !(fname_s.starts_with("appmanifest_") && fname_s.ends_with(".acf")) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(item.path()) else {
+                continue;
+            };
+            let Some(appid) = parse_acf_value(&text, "appid").and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            // Skip Steamworks Common Redistributables (228980)
+            if appid == 0 || appid == 228980 {
+                continue;
+            }
+            let name = parse_acf_value(&text, "name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("App {appid}"));
+            let size = parse_acf_value(&text, "SizeOnDisk")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_updated = parse_acf_value(&text, "LastUpdated")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let entry = map.entry(appid).or_insert_with(|| LibraryGame::new(appid, name.clone()));
+            entry.installed = true;
+            entry.size_on_disk = entry.size_on_disk.max(size);
+            entry.last_updated = entry.last_updated.max(last_updated);
+            if !name.starts_with("App ") {
+                entry.name = name;
+            }
+        }
+    }
+
+    let mut games: Vec<LibraryGame> = map.into_values().collect();
+    games.sort_by(|a, b| {
+        b.installed
+            .cmp(&a.installed)
+            .then_with(|| b.last_updated.cmp(&a.last_updated))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    games
+}
+
+pub fn launch_steam_uri(uri: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", uri])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("couldn't launch {uri}: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = uri;
+        Err("launching Steam URIs is only supported on Windows".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1374,37 @@ mod tests {
         assert!(!ensure_list_entry(&mut lines, "AdditionalApps", 620, "Half-Life"));
         assert!(ensure_list_entry(&mut lines, "AppIds", 621, "Half-Life depot app"));
         assert_eq!(lines.iter().filter(|l| l.contains("620")).count(), 1);
+    }
+
+    #[test]
+    fn fake_app_ids_add_update_resolve_and_remove() {
+        let mut lines: Vec<String> = vec![
+            "AdditionalApps:".into(),
+            "  - 3097560 # Liar's Bar".into(),
+            "FakeAppIds:".into(),
+            "  3097560: 480".into(),
+        ];
+
+        let parsed = parse_fake_app_ids_from_lines(&lines);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].app_id, 3097560);
+        assert_eq!(parsed[0].fake_app_id, 480);
+        assert_eq!(parsed[0].comment.as_deref(), Some("Liar's Bar"));
+
+        // Add global wildcard entry (0 -> 480)
+        assert!(set_fake_app_id_in_lines(&mut lines, 0, 480, Some("All unowned")));
+        assert!(!set_fake_app_id_in_lines(&mut lines, 0, 480, Some("All unowned")));
+
+        // Update existing entry preserving comment when none supplied
+        assert!(set_fake_app_id_in_lines(&mut lines, 0, 730, None));
+        let parsed = parse_fake_app_ids_from_lines(&lines);
+        let zero = parsed.iter().find(|e| e.app_id == 0).unwrap();
+        assert_eq!(zero.fake_app_id, 730);
+        assert_eq!(zero.comment.as_deref(), Some("All unowned"));
+
+        // Remove entry
+        assert!(remove_fake_app_id_in_lines(&mut lines, 0));
+        assert!(!remove_fake_app_id_in_lines(&mut lines, 0));
+        assert_eq!(parse_fake_app_ids_from_lines(&lines).len(), 1);
     }
 }

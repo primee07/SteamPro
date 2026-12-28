@@ -14,7 +14,7 @@ use crate::store;
 use crate::theme;
 use crate::ui;
 
-pub const APP_VERSION: &str = "1.0.8";
+pub const APP_VERSION: &str = "1.1";
 pub const HERO_W: u32 = 1280;
 pub const CAPSULE_W: u32 = 520;
 pub const THUMB_W: u32 = 640;
@@ -23,7 +23,15 @@ pub const SHOT_W: u32 = 1600;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Home,
+    Library,
     Detail(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryFilter {
+    All,
+    Installed,
+    Config,
 }
 
 #[derive(Clone)]
@@ -75,6 +83,7 @@ pub struct SteamBro {
     pub net: Option<Net>,
 
     pub view: View,
+    pub detail_origin: View,
 
     pub menu_open: bool,
     pub profile_menu_open: bool,
@@ -86,6 +95,7 @@ pub struct SteamBro {
     pub cracksteam_result: Option<Result<String, String>>,
     pub cracksteam_uninstalling: bool,
     pub fixing_content_encrypted: bool,
+    pub donating_keys: bool,
     pub update_checking: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
@@ -94,6 +104,16 @@ pub struct SteamBro {
     pub settings_fields: HashMap<String, String>,
     pub settings_bools: HashMap<String, bool>,
     pub settings_rows: HashMap<String, usize>,
+    pub fake_app_ids: Vec<crate::paws_config::FakeAppIdEntry>,
+    pub fake_app_id_input: String,
+    pub fake_target_id_input: String,
+    pub fake_app_comment_input: String,
+    pub library_games: Vec<crate::paws_config::LibraryGame>,
+    pub library_selected: Option<u64>,
+    pub library_filter: LibraryFilter,
+    pub library_search: String,
+    pub library_art_requested: HashSet<u64>,
+    pub library_art_cache: HashMap<u64, (String, String, String)>,
     pub cracksteam_installed: bool,
     pub steam_running: bool,
     pub active_steamid: Option<String>,
@@ -160,6 +180,7 @@ impl SteamBro {
             state,
             net: None,
             view: View::Home,
+            detail_origin: View::Home,
             menu_open: false,
             profile_menu_open: false,
             profile_chip_rect: None,
@@ -170,6 +191,7 @@ impl SteamBro {
             cracksteam_result: None,
             cracksteam_uninstalling: false,
             fixing_content_encrypted: false,
+            donating_keys: false,
             update_checking: false,
             api_key_open: false,
             api_key_input: String::new(),
@@ -178,6 +200,16 @@ impl SteamBro {
             settings_fields: HashMap::new(),
             settings_bools: HashMap::new(),
             settings_rows: HashMap::new(),
+            fake_app_ids: Vec::new(),
+            fake_app_id_input: String::new(),
+            fake_target_id_input: "480".to_string(),
+            fake_app_comment_input: String::new(),
+            library_games: Vec::new(),
+            library_selected: None,
+            library_filter: LibraryFilter::All,
+            library_search: String::new(),
+            library_art_requested: HashSet::new(),
+            library_art_cache: HashMap::new(),
             cracksteam_installed: false,
             steam_running: false,
             active_steamid,
@@ -316,6 +348,29 @@ impl SteamBro {
         }
     }
 
+    pub fn open_donate_keys(&mut self, ctx: &mut Context) {
+        const DONATE_KEYS_ENDPOINT: Option<&str> = Some("https://keys-db.vercel.app/api/donate");
+
+        let Some(endpoint) = DONATE_KEYS_ENDPOINT else {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Set DONATE_KEYS_ENDPOINT in src/app.rs to your Cloudflare Worker URL.".to_string(),
+            );
+            return;
+        };
+        if self.donating_keys {
+            ctx.toast(Some(Icon::Info), "Key donation already in progress…".to_string());
+            return;
+        }
+        self.donating_keys = true;
+        ctx.toast(Some(Icon::Download), "Uploading depot keys to Keys-DB…".to_string());
+        if let Some(net) = &self.net {
+            net::spawn_donate_keys(net, endpoint.to_string(), self.steam_path());
+        } else {
+            self.donating_keys = false;
+        }
+    }
+
     pub fn has_game(&self, appid: u64) -> bool {
         self.paws_status_cache.get(&appid).copied().unwrap_or(false)
     }
@@ -338,6 +393,18 @@ impl SteamBro {
 
     pub fn minimize_window(&self) {
         steam_local::minimize_hwnd(self.hwnd);
+    }
+
+    pub fn is_window_maximized(&self) -> bool {
+        steam_local::is_maximized_hwnd(self.hwnd)
+    }
+
+    pub fn toggle_maximize_window(&self) {
+        steam_local::toggle_maximize_hwnd(self.hwnd);
+    }
+
+    pub fn drag_window(&self) {
+        steam_local::drag_hwnd(self.hwnd);
     }
 
     fn reset_page_queue(&mut self) {
@@ -367,6 +434,9 @@ impl SteamBro {
     }
 
     pub fn open_detail(&mut self, appid: u64, name_hint: &str) {
+        if !matches!(self.view, View::Detail(_)) {
+            self.detail_origin = self.view.clone();
+        }
         self.detail_seq += 1;
         let seq = self.detail_seq;
         self.detail_shot_idx = 0;
@@ -377,6 +447,19 @@ impl SteamBro {
         self.view = View::Detail(appid);
         if let Some(net) = &self.net {
             net::spawn_detail(net, seq, appid);
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if matches!(self.view, View::Detail(_)) {
+            let origin = self.detail_origin.clone();
+            if origin == View::Library {
+                self.open_library();
+            } else {
+                self.view = View::Home;
+            }
+        } else {
+            self.return_home();
         }
     }
 
@@ -491,6 +574,53 @@ impl SteamBro {
         ctx.toast(Some(Icon::Trash), "API key removed.".to_string());
     }
 
+    pub fn open_library(&mut self) {
+        self.view = View::Library;
+        self.is_search_mode = false;
+        self.menu_open = false;
+        self.profile_menu_open = false;
+        self.refresh_library();
+    }
+
+    pub fn refresh_library(&mut self) {
+        let mut games = crate::paws_config::load_library(&self.steam_path());
+        for g in &mut games {
+            if let Some((header, poster, hero)) = self.library_art_cache.get(&g.appid) {
+                if !header.is_empty() {
+                    g.header_url = header.clone();
+                }
+                if !poster.is_empty() {
+                    g.poster_url = poster.clone();
+                }
+                if !hero.is_empty() {
+                    g.hero_url = hero.clone();
+                }
+            }
+        }
+        let valid = self
+            .library_selected
+            .is_some_and(|id| games.iter().any(|g| g.appid == id));
+        if !valid {
+            self.library_selected = games.first().map(|g| g.appid);
+        }
+        self.library_games = games;
+    }
+
+    pub fn launch_library_game(&mut self, ctx: &mut Context, appid: u64, installed: bool) {
+        let uri = if installed {
+            format!("steam://rungameid/{appid}")
+        } else {
+            format!("steam://install/{appid}")
+        };
+        match crate::paws_config::launch_steam_uri(&uri) {
+            Ok(()) => {
+                let verb = if installed { "Launching" } else { "Opening install for" };
+                ctx.toast(Some(Icon::Play), format!("{verb} AppID {appid} via Steam…"));
+            }
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.menu_open = false;
@@ -498,7 +628,82 @@ impl SteamBro {
         self.settings_fields.clear();
         self.settings_bools.clear();
         self.settings_rows.clear();
+        self.refresh_fake_app_ids();
+        self.fake_app_id_input.clear();
+        if self.fake_target_id_input.trim().is_empty() {
+            self.fake_target_id_input = "480".to_string();
+        }
+        self.fake_app_comment_input.clear();
         self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
+    }
+
+    pub fn refresh_fake_app_ids(&mut self) {
+        let entries = crate::paws_config::list_fake_app_ids();
+        self.settings_rows.insert("FakeAppIds".to_string(), entries.len());
+        self.fake_app_ids = entries;
+    }
+
+    pub fn add_fake_app_id(&mut self, ctx: &mut Context) {
+        let Ok(app_id) = self.fake_app_id_input.trim().parse::<u64>() else {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Enter a valid numeric App ID (or 0 for all unowned).".to_string(),
+            );
+            return;
+        };
+        let Ok(fake_id) = self.fake_target_id_input.trim().parse::<u64>() else {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Enter a valid target Fake App ID (e.g. 480).".to_string(),
+            );
+            return;
+        };
+        if fake_id == 0 {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Target Fake App ID must be greater than 0 (e.g. 480).".to_string(),
+            );
+            return;
+        }
+        let comment = self
+            .fake_app_comment_input
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_string();
+        let comment_opt = (!comment.is_empty()).then_some(comment.as_str());
+        match crate::paws_config::set_fake_app_id(app_id, fake_id, comment_opt) {
+            Ok(_) => {
+                self.fake_app_id_input.clear();
+                self.fake_app_comment_input.clear();
+                self.refresh_fake_app_ids();
+                ctx.toast(
+                    Some(Icon::Check),
+                    format!("Mapped AppID {app_id} -> {fake_id}."),
+                );
+            }
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
+    }
+
+    pub fn remove_fake_app_id(&mut self, ctx: &mut Context, app_id: u64) {
+        match crate::paws_config::remove_fake_app_id(app_id) {
+            Ok(true) => {
+                self.refresh_fake_app_ids();
+                ctx.toast(
+                    Some(Icon::Trash),
+                    format!("Removed FakeAppIds entry for {app_id}."),
+                );
+            }
+            Ok(false) => {
+                self.refresh_fake_app_ids();
+                ctx.toast(
+                    Some(Icon::Warning),
+                    format!("No FakeAppIds entry found for {app_id}."),
+                );
+            }
+            Err(e) => ctx.toast(Some(Icon::Warning), e),
+        }
     }
 
     pub fn setting_field(&mut self, key: &'static str, default: &str) -> String {
@@ -687,15 +892,24 @@ impl SteamBro {
     }
 
     fn backdrop_art_for(&mut self, view: &View) -> Option<Img> {
-        let View::Detail(appid) = view else {
-            return None;
-        };
-        let appid = *appid;
-        let (bg, header) = match self.details.get(&appid).map(|e| &e.state) {
-            Some(DetailState::Loaded(d)) => (d.background.clone(), d.header_image.clone()),
-            _ => return None,
-        };
-        self.want_image(&bg, Some(&header), HERO_W)
+        match view {
+            View::Detail(appid) => {
+                let appid = *appid;
+                let (bg, header) = match self.details.get(&appid).map(|e| &e.state) {
+                    Some(DetailState::Loaded(d)) => (d.background.clone(), d.header_image.clone()),
+                    _ => return None,
+                };
+                self.want_image(&bg, Some(&header), HERO_W)
+            }
+            View::Library => {
+                let sel = self.library_selected?;
+                let g = self.library_games.iter().find(|g| g.appid == sel)?;
+                let hero = g.hero_url.clone();
+                let header = g.header_url.clone();
+                self.want_image(&hero, Some(&header), HERO_W)
+            }
+            View::Home => None,
+        }
     }
 
 
@@ -836,9 +1050,50 @@ impl SteamBro {
                         let id = ctx.add_image(data.width, data.height, data.pixels);
                         ImageSlot::Ready { id, w: data.width, h: data.height }
                     }
-                    _ => ImageSlot::Failed,
+                    _ => {
+                        let failed_ids: Vec<u64> = self
+                            .library_games
+                            .iter()
+                            .filter(|g| {
+                                g.poster_url == key.url
+                                    || g.hero_url == key.url
+                                    || g.header_url == key.url
+                            })
+                            .map(|g| g.appid)
+                            .collect();
+                        for aid in failed_ids {
+                            if self.library_art_requested.insert(aid)
+                                && let Some(net) = &self.net
+                            {
+                                net::spawn_library_art(net, aid);
+                            }
+                        }
+                        ImageSlot::Failed
+                    }
                 };
                 self.images.insert(key, slot);
+            }
+            Event::LibraryArt {
+                appid,
+                header,
+                poster,
+                hero,
+            } => {
+                self.library_art_cache.insert(
+                    appid,
+                    (header.clone(), poster.clone(), hero.clone()),
+                );
+                if let Some(g) = self.library_games.iter_mut().find(|g| g.appid == appid) {
+                    if !header.is_empty() {
+                        g.header_url = header;
+                    }
+                    if !poster.is_empty() {
+                        g.poster_url = poster;
+                    }
+                    if !hero.is_empty() {
+                        g.hero_url = hero;
+                    }
+                }
             }
             Event::PawsAddFinished { appid, result, downloads_remaining, key_invalid } => {
                 self.paws_adding_appid = None;
@@ -940,6 +1195,13 @@ impl SteamBro {
                     Err(e) => ctx.toast(Some(Icon::Warning), e),
                 }
             }
+            Event::DonateKeysFinished { result } => {
+                self.donating_keys = false;
+                match result {
+                    Ok(msg) => ctx.toast(Some(Icon::Check), msg),
+                    Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
+            }
             Event::UpdateChecked { result, manual } => {
                 self.update_checking = false;
                 match result {
@@ -1005,9 +1267,6 @@ impl App for SteamBro {
         }
         if let (Some(net), Some(key)) = (&self.net, self.state.api_key.clone()) {
             net::spawn_key_status(net, key);
-        }
-        if !crate::crackproxy::is_installed(&self.steam_path()) {
-            self.start_cracksteam_install();
         }
         if let Some(net) = &self.net {
             net::spawn_update_check(net, false);
@@ -1097,6 +1356,9 @@ impl App for SteamBro {
         match self.view.clone() {
             View::Home => {
                 region(ctx, "browse", content, |ui| ui::browse::home_or_search(self, ui));
+            }
+            View::Library => {
+                region(ctx, "library", content, |ui| ui::library::library_view(self, ui));
             }
             View::Detail(appid) => {
                 region(ctx, ("detail", appid), content, |ui| ui::detail::detail(self, ui));

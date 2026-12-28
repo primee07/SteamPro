@@ -1,4 +1,3 @@
-
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 
@@ -27,7 +26,7 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
     ui.painter().fill(
         screen,
         0.0,
-        Color::rgba(6.0 / 255.0, 8.0 / 255.0, 14.0 / 255.0, 0.70 * pop),
+        Color::rgba(5.0 / 255.0, 7.0 / 255.0, 13.0 / 255.0, 0.78 * pop),
     );
     let scrim = ui.interact(ui.make_id("lb-scrim"), screen, Sense::Click);
     let mut close = scrim.clicked();
@@ -41,6 +40,7 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
     let cl = (n > 1).then(|| ui.layout_text(&format!("{} / {n}", index + 1), &TextStyle::new(11.0).weight(Weight::Bold)));
     {
         let mut p = ui.painter();
+        p.opacity = pop;
         p.text(vec2(screen.min.x + 28.0, screen.min.y + 24.0), &tl, theme::TEXT_WHITE);
         if let Some(cl) = &cl {
             let _ = widgets::paint_pill(
@@ -51,8 +51,8 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
                 cl,
                 9.0,
                 Corner::Radius(6.0),
-                theme::ACCENT.alpha(0.14),
-                theme::ACCENT.alpha(0.30),
+                theme::ACCENT.alpha(0.15),
+                theme::ACCENT.alpha(0.32),
                 theme::ACCENT_BRIGHT,
             );
         }
@@ -68,7 +68,7 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
 
     let area = Rect {
         min: vec2(screen.min.x + 92.0, screen.min.y + 72.0),
-        max: vec2(screen.max.x - 92.0, screen.max.y - 34.0),
+        max: vec2(screen.max.x - 92.0, screen.max.y - 44.0),
     };
     let img = app.want_image(&item.url, item.fallback.as_deref(), SHOT_W);
     let aspect = match img {
@@ -76,22 +76,51 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
         None => 16.0 / 9.0,
     };
     let fit_target = widgets::fit_rect(area, aspect);
-    let fit_scale = 0.96 + 0.04 * pop;
+    let fit_scale = 0.94 + 0.06 * pop;
     let fit = Rect::from_center_size(fit_target.center(), fit_target.size() * fit_scale);
 
     let _ = ui.glass(Id::new("lb-frame-g"), fit, Corner::Radius(12.0), theme::CARD_GLASS, true);
     {
         let mut p = ui.painter();
         p.opacity = pop;
-        p.fill(fit, Corner::Radius(12.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.45));
-        widgets::paint_art(&mut p, fit, Corner::Radius(10.0), img, index as u64 * 17 + 1);
-        p.stroke(fit.shrink(0.5), Corner::Radius(12.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+        p.fill(fit, Corner::Radius(12.0), Color::rgba(11.0 / 255.0, 14.0 / 255.0, 22.0 / 255.0, 0.50));
+    }
+    widgets::paint_art_smooth(
+        &mut ui,
+        ("lb-art", app.lightbox_seq, index),
+        fit,
+        Corner::Radius(12.0),
+        img,
+        index as u64 * 17 + 1,
+        1.0,
+        pop,
+    );
+    {
+        let mut p = ui.painter();
+        p.opacity = pop;
+        p.stroke(fit.shrink(0.5), Corner::Radius(12.0), 1.0, Color::rgba(1.0, 1.0, 1.0, 0.16));
     }
     if img.is_none() {
         let sr = Rect::from_center_size(fit.center(), Vec2::splat(32.0));
         ui.in_rect("lb-spin", sr, |ui| {
             ui.add(Spinner::new().size(28.0));
         });
+    }
+
+    let hint_txt = if n > 1 {
+        "Click image or use ← / → to browse   •   Esc to close"
+    } else {
+        "Click outside or press Esc to close"
+    };
+    let hl = ui.layout_text(hint_txt, &TextStyle::new(11.0).weight(Weight::Medium));
+    {
+        let mut p = ui.painter();
+        p.opacity = pop * 0.75;
+        p.text(
+            vec2(screen.center().x - hl.size.x * 0.5, screen.max.y - 26.0),
+            &hl,
+            theme::TEXT_DIM,
+        );
     }
 
     let img_resp = ui.interact(ui.make_id(("lb-img", index)), fit, Sense::Click);
@@ -104,12 +133,12 @@ pub fn lightbox(app: &mut SteamBro, ctx: &mut Context) {
     }
 
     if n > 1 {
-        let pr = Rect::from_center_size(vec2(screen.min.x + 48.0, area.center().y), vec2(36.0, 36.0));
-        if widgets::glass_button(&mut ui, "lb-prev", pr, "", Some(Icon::ChevronLeft), BtnVariant::Circle, 18.0, true).clicked() {
+        let pr = Rect::from_center_size(vec2(screen.min.x + 48.0, area.center().y), vec2(38.0, 38.0));
+        if widgets::glass_button(&mut ui, "lb-prev", pr, "", Some(Icon::ChevronLeft), BtnVariant::Circle, 19.0, true).clicked() {
             app.lightbox_step(-1);
         }
-        let nr = Rect::from_center_size(vec2(screen.max.x - 48.0, area.center().y), vec2(36.0, 36.0));
-        if widgets::glass_button(&mut ui, "lb-next", nr, "", Some(Icon::ChevronRight), BtnVariant::Circle, 18.0, true).clicked() {
+        let nr = Rect::from_center_size(vec2(screen.max.x - 48.0, area.center().y), vec2(38.0, 38.0));
+        if widgets::glass_button(&mut ui, "lb-next", nr, "", Some(Icon::ChevronRight), BtnVariant::Circle, 19.0, true).clicked() {
             app.lightbox_step(1);
         }
     }

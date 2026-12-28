@@ -524,8 +524,64 @@ pub fn minimize_hwnd(hwnd: isize) {
     }
 }
 
+#[cfg(windows)]
+pub fn is_maximized_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+    unsafe { IsZoomed(hwnd as _) != 0 }
+}
+
+#[cfg(windows)]
+pub fn toggle_maximize_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindow,
+    };
+    unsafe {
+        let cmd = if IsZoomed(hwnd as _) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindow(hwnd as _, cmd);
+    }
+}
+
+#[cfg(windows)]
+pub fn drag_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTCAPTION, PostMessageW, SendMessageW, WM_LBUTTONUP, WM_NCLBUTTONDOWN,
+    };
+    unsafe {
+        ReleaseCapture();
+        SendMessageW(hwnd as _, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+        // Windows' modal move loop consumes WM_LBUTTONUP, so re-post it to keep
+        // winit/rust-glass input state in sync after the drag finishes.
+        PostMessageW(hwnd as _, WM_LBUTTONUP, 0, 0);
+    }
+}
+
 #[cfg(not(windows))]
 pub fn minimize_hwnd(_hwnd: isize) {}
+
+#[cfg(not(windows))]
+pub fn is_maximized_hwnd(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn toggle_maximize_hwnd(_hwnd: isize) {}
+
+#[cfg(not(windows))]
+pub fn drag_hwnd(_hwnd: isize) {}
 
 // ================================================================ paws CLI bridge
 

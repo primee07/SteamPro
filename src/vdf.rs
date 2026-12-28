@@ -289,6 +289,113 @@ pub fn remove_depot_keys(steam_root: &Path, depot_ids: &[String]) -> Result<Vec<
     Ok(removed)
 }
 
+/// Extracts `(depot_id, decryption_key)` pairs from `config.vdf`'s `"depots"` section.
+/// Only reads inside `"depots" { ... }` so account/cache sections are never touched.
+pub fn extract_depot_keys(steam_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let path = config_vdf_path(steam_root)
+        .ok_or_else(|| "Steam config.vdf not found.".to_string())?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Couldn't read config.vdf: {e}"))?;
+    Ok(parse_depot_keys(&content))
+}
+
+fn parse_quoted_at(content: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = content.as_bytes();
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'"' => return Some((out, i + 1)),
+            _ => {
+                let ch = content[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn extract_decryption_key_in_block(block: &str) -> Option<String> {
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some((key, after_key)) = parse_quoted_at(block, i) {
+                let mut j = after_key;
+                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                if key.eq_ignore_ascii_case("DecryptionKey") {
+                    if let Some((val, _)) = parse_quoted_at(block, j) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+                i = after_key;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn parse_depot_keys(content: &str) -> Vec<(String, String)> {
+    let Some(depots_open) = find_depots_section_open(content) else {
+        return Vec::new();
+    };
+    let depots_end = block_end_after(content, depots_open).unwrap_or(content.len());
+    let bytes = content.as_bytes();
+    let mut i = depots_open;
+    let mut out: Vec<(String, String)> = Vec::new();
+
+    while i < depots_end {
+        if bytes[i] == b'"' {
+            if let Some((name, after_name)) = parse_quoted_at(content, i) {
+                let mut j = after_name;
+                while j < depots_end && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                if j < depots_end && bytes[j] == b'{' {
+                    let block_open = j + 1;
+                    let block_end = block_end_after(content, block_open).unwrap_or(depots_end).min(depots_end);
+                    if !name.is_empty() && name.len() <= 12 && name.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Some(dec_key) = extract_decryption_key_in_block(&content[block_open..block_end]) {
+                            let is_hex = (16..=128).contains(&dec_key.len())
+                                && dec_key.bytes().all(|b| b.is_ascii_hexdigit());
+                            if is_hex {
+                                out.push((name, dec_key.to_ascii_lowercase()));
+                            }
+                        }
+                    }
+                    i = block_end;
+                    continue;
+                }
+                i = after_name;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.sort_by(|a, b| match (a.0.parse::<u64>(), b.0.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.0.cmp(&b.0),
+    });
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +444,29 @@ mod tests {
         let on_disk = std::fs::read_to_string(dir.join("config").join("config.vdf")).unwrap();
         assert!(on_disk.contains("\"DecryptionKey\"\t\t\"abc123\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_only_depots_decryption_keys() {
+        let vdf = concat!(
+            "\"InstallConfigStore\"\n{\n",
+            "\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n",
+            "\t\t\t\t\"ConnectCache\"\n\t\t\t\t{\n\t\t\t\t\t\"123\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"should_ignore\"\n\t\t\t\t\t}\n\t\t\t\t}\n",
+            "\t\t\t\t\"depots\"\n\t\t\t\t{\n",
+            "\t\t\t\t\t\"620\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"deadbeefdeadbeef\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t\t\"400\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"CAFEBABECAFEBABE\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t\t\"999\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"not_a_hex_key_value\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"no key here\"\n\t\t\t\t\t}\n",
+            "\t\t\t\t}\n",
+            "\t\t\t}\n\t\t}\n\t}\n}\n",
+        );
+        let keys = parse_depot_keys(vdf);
+        assert_eq!(
+            keys,
+            vec![
+                ("400".to_string(), "cafebabecafebabe".to_string()),
+                ("620".to_string(), "deadbeefdeadbeef".to_string()),
+            ]
+        );
     }
 }

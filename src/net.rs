@@ -50,6 +50,12 @@ pub enum Event {
         key: ImageKey,
         result: Result<ImageData, String>,
     },
+    LibraryArt {
+        appid: u64,
+        header: String,
+        poster: String,
+        hero: String,
+    },
     PawsAddFinished {
         appid: u64,
         result: Result<String, String>,
@@ -86,6 +92,9 @@ pub enum Event {
     },
     ContentEncryptedFixed {
         result: Result<usize, String>,
+    },
+    DonateKeysFinished {
+        result: Result<String, String>,
     },
     UpdateChecked {
         result: Result<Option<crate::selfupdate::AvailableUpdate>, String>,
@@ -277,6 +286,7 @@ pub fn spawn_discover_page(net: &Net, seq: u64, page_offset: usize, seen_ids: Ha
                     if let Ok(pjson) = get_json(&purl, TTL_DISCOVER) {
                         steam::apply_batch_prices(&pjson, &mut list);
                     }
+                    enrich_discover_art(&mut list);
                 }
                 list
             });
@@ -291,7 +301,7 @@ pub fn spawn_search(net: &Net, seq: u64, term: String) {
             .and_then(|j| steam::parse_storesearch(&j))
             .map(|items| {
                 let mut seen = HashSet::new();
-                items
+                let mut list: Vec<steam::DiscoverItem> = items
                     .into_iter()
                     .filter(|it| seen.insert(it.appid))
                     .map(|it| {
@@ -313,7 +323,9 @@ pub fn spawn_search(net: &Net, seq: u64, term: String) {
                             discount,
                         }
                     })
-                    .collect()
+                    .collect();
+                enrich_discover_art(&mut list);
+                list
             });
         em.emit(Event::Search { seq, result });
     });
@@ -427,6 +439,41 @@ pub fn spawn_fix_content_encrypted(net: &Net, steam_root: std::path::PathBuf) {
     });
 }
 
+pub fn spawn_donate_keys(net: &Net, endpoint: String, steam_root: std::path::PathBuf) {
+    net.api(move |em| {
+        let result = (|| -> Result<String, String> {
+            let keys = crate::vdf::extract_depot_keys(&steam_root)?;
+            if keys.is_empty() {
+                return Err("No depot decryption keys found in config.vdf.".to_string());
+            }
+            let sent = keys.len();
+            let map: std::collections::BTreeMap<String, String> = keys.into_iter().collect();
+            let body = serde_json::to_vec(&serde_json::json!({ "keys": map }))
+                .map_err(|e| format!("Failed to serialize keys: {e}"))?;
+            let resp = crate::http::post_with_headers(
+                &endpoint,
+                "SteamBro",
+                &[("Content-Type", "application/json")],
+                &body,
+                30,
+                64 * 1024,
+            )?;
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp) {
+                if let (Some(added), Some(total)) = (
+                    v.get("added").and_then(|x| x.as_u64()),
+                    v.get("total").and_then(|x| x.as_u64()),
+                ) {
+                    return Ok(format!(
+                        "Donated {sent} key(s) ({added} new, {total} total in Keys-DB)."
+                    ));
+                }
+            }
+            Ok(format!("Donated {sent} depot key(s) to Keys-DB."))
+        })();
+        em.emit(Event::DonateKeysFinished { result });
+    });
+}
+
 pub fn spawn_update_check(net: &Net, manual: bool) {
     net.api(move |em| {
         let result = crate::selfupdate::check_for_update();
@@ -447,6 +494,142 @@ pub fn spawn_profile_avatar(net: &Net, steamid64: String) {
     net.api(move |em| {
         let result = crate::steam_local::fetch_profile_avatar_url(&steamid64);
         em.emit(Event::ProfileAvatar { steamid64: steamid64.clone(), result });
+    });
+}
+
+/// Batch-resolves exact high-resolution hashed Steam Store assets (`header` /
+/// `main_capsule`) via `IStoreBrowseService/GetItems/v1/` so Home and Search
+/// cards never fall back to blurry `capsule_231x87.jpg` thumbnails.
+fn enrich_discover_art(list: &mut [steam::DiscoverItem]) {
+    if list.is_empty() {
+        return;
+    }
+    let ids_json: Vec<String> = list
+        .iter()
+        .map(|it| format!("%7B%22appid%22%3A{}%7D", it.appid))
+        .collect();
+    let url = format!(
+        "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=%7B%22ids%22%3A%5B{}%5D%2C%22context%22%3A%7B%22language%22%3A%22english%22%2C%22country_code%22%3A%22US%22%7D%2C%22data_request%22%3A%7B%22include_assets%22%3Atrue%7D%7D",
+        ids_json.join(",")
+    );
+    let Ok(json) = get_json(&url, TTL_APPDETAILS) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return;
+    };
+    let Some(items) = val.pointer("/response/store_items").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let mut resolved = std::collections::HashMap::with_capacity(items.len());
+    for entry in items {
+        let Some(appid) = entry.get("appid").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(assets) = entry.get("assets") else {
+            continue;
+        };
+        let fmt_str = assets
+            .get("asset_url_format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("steam/apps/{appid}/${FILENAME}");
+        let build_url = |key: &str| -> Option<String> {
+            let file = assets.get(key)?.as_str()?;
+            if file.is_empty() {
+                return None;
+            }
+            let path = fmt_str
+                .replace("${FILENAME}", file)
+                .replace("{appid}", &appid.to_string());
+            Some(format!(
+                "https://shared.fastly.steamstatic.com/store_item_assets/{path}"
+            ))
+        };
+        let best = build_url("header").or_else(|| build_url("main_capsule"));
+        let alt = build_url("main_capsule").or_else(|| build_url("header"));
+        if let Some(primary) = best {
+            resolved.insert(appid, (primary, alt));
+        }
+    }
+    for it in list.iter_mut() {
+        if let Some((primary, alt)) = resolved.get(&it.appid) {
+            it.image = primary.clone();
+            if let Some(fb) = alt {
+                it.fallback_image = fb.clone();
+            }
+        }
+    }
+}
+
+pub fn spawn_library_art(net: &Net, appid: u64) {
+    net.api(move |em| {
+        // Primary: Steam's official IStoreBrowseService/GetItems/v1 API returns exact hashed
+        // full-res library_capsule (600x900 portrait), library_hero, and header assets.
+        let browse_url = format!(
+            "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=%7B%22ids%22%3A%5B%7B%22appid%22%3A{appid}%7D%5D%2C%22context%22%3A%7B%22language%22%3A%22english%22%2C%22country_code%22%3A%22US%22%7D%2C%22data_request%22%3A%7B%22include_assets%22%3Atrue%7D%7D"
+        );
+        if let Ok(json) = get_json(&browse_url, TTL_APPDETAILS)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json)
+            && let Some(item) = val
+                .pointer("/response/store_items/0/assets")
+        {
+            let fmt_str = item
+                .get("asset_url_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("steam/apps/{appid}/${FILENAME}");
+            let build_url = |key: &str| -> Option<String> {
+                let file = item.get(key)?.as_str()?;
+                if file.is_empty() {
+                    return None;
+                }
+                let path = fmt_str
+                    .replace("${FILENAME}", file)
+                    .replace("{appid}", &appid.to_string());
+                Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/{path}"))
+            };
+            let header = build_url("header")
+                .or_else(|| build_url("main_capsule"))
+                .unwrap_or_default();
+            let poster = build_url("library_capsule")
+                .or_else(|| build_url("hero_capsule"))
+                .or_else(|| build_url("header"))
+                .unwrap_or_default();
+            let hero = build_url("library_hero")
+                .or_else(|| build_url("page_background"))
+                .or_else(|| build_url("header"))
+                .unwrap_or_default();
+            if !header.is_empty() || !poster.is_empty() || !hero.is_empty() {
+                em.emit(Event::LibraryArt {
+                    appid,
+                    header,
+                    poster,
+                    hero,
+                });
+                return;
+            }
+        }
+
+        // Fallback: appdetails API if GetItems didn't return asset data.
+        let url = steam::appdetails_url(appid);
+        if let Ok(json) = get_json(&url, TTL_APPDETAILS)
+            && let Ok(Some(d)) = steam::parse_appdetails(&json, appid)
+        {
+            let header = d.header_image;
+            let poster = header.clone();
+            let hero = if !d.background.is_empty() {
+                d.background
+            } else {
+                header.clone()
+            };
+            if !header.is_empty() || !poster.is_empty() || !hero.is_empty() {
+                em.emit(Event::LibraryArt {
+                    appid,
+                    header,
+                    poster,
+                    hero,
+                });
+            }
+        }
     });
 }
 

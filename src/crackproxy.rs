@@ -141,8 +141,61 @@ pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<
     Ok(if output.is_empty() { "Crack Steam installed.".to_string() } else { output })
 }
 
-pub fn uninstall(_steam_root: &Path) -> Result<String, String> {
+fn installed_loader_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let raw = crate::steam_local::reg_query_value(IFEO_KEY, "Debugger")?;
+        let trimmed = raw.trim().trim_matches('"');
+        let exe_path = Path::new(trimmed);
+        exe_path.parent().map(|p| p.to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn cleanup_loader_files(dirs: &[PathBuf], log: &mut crate::applog::AddLog) -> (usize, Vec<String>) {
+    let mut removed = 0usize;
+    let mut failed = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for spec in &FILES {
+            let path = dir.join(spec.name);
+            if !path.exists() {
+                continue;
+            }
+            let mut ok = fs::remove_file(&path).is_ok();
+            if !ok {
+                // Process shutdown from --uninstall may release DLL/EXE locks shortly after exit.
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if !path.exists() || fs::remove_file(&path).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                removed += 1;
+                log.step(format!("deleted {}", path.display()));
+            } else {
+                log.step(format!("could not delete {} (still locked?)", path.display()));
+                failed.push(path.display().to_string());
+            }
+        }
+    }
+    (removed, failed)
+}
+
+pub fn uninstall(steam_root: &Path) -> Result<String, String> {
     let mut log = crate::applog::AddLog::for_task("crackproxy uninstall");
+    let loader_dir = installed_loader_dir();
+    if let Some(d) = &loader_dir {
+        log.step(format!("IFEO loader dir before uninstall: {}", d.display()));
+    }
     let dir = stage_dir();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't create staging dir: {e}"))?;
@@ -154,7 +207,33 @@ pub fn uninstall(_steam_root: &Path) -> Result<String, String> {
     }
 
     let result = run_loader(&dir, "--uninstall", &mut log);
+    let mut target_dirs = vec![steam_root.to_path_buf()];
+    if let Some(d) = loader_dir {
+        if !target_dirs.iter().any(|existing| existing == &d) {
+            target_dirs.push(d);
+        }
+    }
+    let (removed, failed) = cleanup_loader_files(&target_dirs, &mut log);
+    let _ = fs::remove_dir_all(&dir);
     log.flush();
+
     let output = result?;
-    Ok(if output.is_empty() { "Crack Steam uninstalled.".to_string() } else { output })
+    if !failed.is_empty() {
+        return Err(format!(
+            "IFEO unloaded, but couldn't delete {} file(s): {}",
+            failed.len(),
+            failed.join(", ")
+        ));
+    }
+    Ok(if output.is_empty() {
+        if removed > 0 {
+            format!("Crack Steam uninstalled ({removed} file(s) removed).")
+        } else {
+            "Crack Steam uninstalled.".to_string()
+        }
+    } else if removed > 0 {
+        format!("{output} ({removed} file(s) removed.)")
+    } else {
+        output
+    })
 }
