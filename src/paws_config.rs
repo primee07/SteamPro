@@ -218,28 +218,50 @@ fn parse_manifest_filename(name: &str) -> Option<(u64, u64)> {
     Some((depot, manifest))
 }
 
-/// `%AppData%\SLSsteam\config.yaml`, then `%USERPROFILE%\.config\SLSsteam\config.yaml` - this is
-/// the exact, only fallback chain the real hook's own source uses (`config.cpp::getConfigDir`,
-/// Windows branch). `SLSCrackSteam` was a wrong assumption carried over from a different fork's
-/// naming and never matched what this hook actually reads - dropped entirely, not even as a
-/// fallback, so nothing this tool writes can ever land in a file the hook doesn't look at again.
-pub fn find_config_path() -> Option<PathBuf> {
+fn slssteam_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let primary = PathBuf::from(&appdata).join("SLSsteam").join("config.yaml");
-        if primary.is_file() {
-            return Some(primary);
-        }
+        dirs.push(PathBuf::from(appdata).join("SLSsteam"));
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let fallback = PathBuf::from(&profile).join(".config").join("SLSsteam").join("config.yaml");
-        if fallback.is_file() {
-            return Some(fallback);
+        let p = PathBuf::from(profile).join(".config").join("SLSsteam");
+        if !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
         }
     }
-    None
+    dirs
+}
+
+/// Returns every existing `config.yaml` across `%AppData%\SLSsteam` and
+/// `%USERPROFILE%\.config\SLSsteam` (or any existing `SLSsteam` directory if
+/// `config.yaml` hasn't been created yet).
+pub fn find_all_config_paths() -> Vec<PathBuf> {
+    let dirs = slssteam_dirs();
+    let files: Vec<PathBuf> = dirs
+        .iter()
+        .map(|d| d.join("config.yaml"))
+        .filter(|p| p.is_file())
+        .collect();
+    if !files.is_empty() {
+        return files;
+    }
+    dirs.into_iter()
+        .filter(|d| d.is_dir())
+        .map(|d| d.join("config.yaml"))
+        .collect()
+}
+
+/// `%AppData%\SLSsteam\config.yaml`, then `%USERPROFILE%\.config\SLSsteam\config.yaml` - this is
+/// the exact, only fallback chain the real hook's own source uses (`config.cpp::getConfigDir`,
+/// Windows branch).
+pub fn find_config_path() -> Option<PathBuf> {
+    find_all_config_paths().into_iter().next()
 }
 
 fn read_lines(path: &PathBuf) -> std::io::Result<Vec<String>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
     let text = fs::read_to_string(path)?;
     Ok(text.lines().map(|l| l.to_string()).collect())
 }
@@ -562,24 +584,38 @@ pub fn set_fake_app_id(
     fake_app_id: u64,
     comment: Option<&str>,
 ) -> Result<bool, String> {
-    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-    let changed = set_fake_app_id_in_lines(&mut lines, app_id, fake_app_id, comment);
-    if changed {
-        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("config.yaml not found".to_string());
     }
-    Ok(changed)
+    let mut any_changed = false;
+    for path in paths {
+        let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let changed = set_fake_app_id_in_lines(&mut lines, app_id, fake_app_id, comment);
+        if changed {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+            any_changed = true;
+        }
+    }
+    Ok(any_changed)
 }
 
 /// Removes a `FakeAppIds` entry by `app_id` from `config.yaml`.
 pub fn remove_fake_app_id(app_id: u64) -> Result<bool, String> {
-    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-    let removed = remove_fake_app_id_in_lines(&mut lines, app_id);
-    if removed {
-        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("config.yaml not found".to_string());
     }
-    Ok(removed)
+    let mut any_removed = false;
+    for path in paths {
+        let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let removed = remove_fake_app_id_in_lines(&mut lines, app_id);
+        if removed {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+            any_removed = true;
+        }
+    }
+    Ok(any_removed)
 }
 
 /// Reads a single top-level scalar field (`FakeWalletBalance`, `SafeMode`, ...) straight out of
@@ -597,20 +633,34 @@ pub fn get_scalar(key: &str) -> Option<String> {
 /// rules exactly so SLSsteam's own yaml reader keeps booleans/numbers typed instead of them
 /// turning into quoted strings.
 pub fn set_scalar(key: &str, value: &str) -> Result<bool, String> {
-    let path = find_config_path().ok_or_else(|| "config.yaml not found".to_string())?;
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-    let rendered = format!("{key}: {}", render_scalar_value(value));
-    match top_level_scalar_index(&lines, key) {
-        Some(i) => {
-            if lines[i].trim_end() == rendered.trim_end() {
-                return Ok(false);
-            }
-            lines[i] = rendered;
-        }
-        None => lines.push(rendered),
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("config.yaml not found".to_string());
     }
-    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
-    Ok(true)
+    let rendered = format!("{key}: {}", render_scalar_value(value));
+    let mut any_changed = false;
+    for path in paths {
+        let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let changed = match top_level_scalar_index(&lines, key) {
+            Some(i) => {
+                if lines[i].trim_end() == rendered.trim_end() {
+                    false
+                } else {
+                    lines[i] = rendered.clone();
+                    true
+                }
+            }
+            None => {
+                lines.push(rendered.clone());
+                true
+            }
+        };
+        if changed {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+            any_changed = true;
+        }
+    }
+    Ok(any_changed)
 }
 
 /// Writes a parsed lua bundle straight into config.yaml, replicating paws' own surgical line
@@ -636,75 +686,22 @@ pub fn add_game_native(appid: u64, name: &str, lua_text: &str) -> Result<String,
 /// resolves to, not whatever name the source archive gave it) and injects every parsed depot key
 /// into `config.vdf`. `log` collects a step-by-step trace of what actually happened, written to
 /// `%LOCALAPPDATA%\SteamBro\logs\add-game.log` by the caller.
-pub fn add_bundle_native(
+fn apply_bundle_to_lines(
+    lines: &mut Vec<String>,
     appid: u64,
     name: &str,
-    lua_text: &str,
-    manifest_files: &[PathBuf],
-    steam_root: Option<&Path>,
-    log: &mut crate::applog::AddLog,
-) -> Result<String, String> {
-    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
-    log.step(format!("config.yaml resolved at {}", path.display()));
-    let bundle = parse_lua(lua_text);
-    log.step(format!(
-        "lua parsed: {} app id(s), {} decryption key(s), {} manifest id(s), {} token(s), {} dlc(s)",
-        bundle.app_ids.len(),
-        bundle.decryption_keys.len(),
-        bundle.manifest_ids.len(),
-        bundle.app_tokens.len(),
-        bundle.dlc_names.len()
-    ));
-    if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
-        log.step("no addappid()/setdepotkey() calls found - aborting");
-        return Err("no addappid()/setdepotkey() calls found in this bundle".to_string());
-    }
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-
-    let depot_ids: std::collections::HashSet<u64> = bundle
-        .manifest_ids
-        .keys()
-        .copied()
-        .chain(bundle.decryption_keys.keys().copied().filter(|id| *id != appid))
-        .collect();
-    let real_apps: Vec<u64> = if bundle.app_ids.is_empty() {
-        vec![appid]
-    } else {
-        bundle.app_ids.iter().copied().filter(|a| !depot_ids.contains(a) || *a == appid).collect()
-    };
+    bundle: &LuaBundle,
+    real_apps: &[u64],
+    keep_depot_ids: &std::collections::HashSet<u64>,
+    package_capable: bool,
+) -> (usize, Vec<String>, Vec<(String, String)>) {
     let entry_name = |id: u64| bundle.names.get(&id).cloned().unwrap_or_else(|| name.to_string());
-
-    let build_keys = steam_root.map(crate::sls_build::build_keys).unwrap_or_default();
-    let package_capable = build_keys.contains(&"AdditionalPackageApps");
-    log.step(format!(
-        "SLSsteam build: {} (private keys detected: {})",
-        if build_keys.is_empty() { "public / not found" } else { "private" },
-        if build_keys.is_empty() { "none".to_string() } else { build_keys.join(", ") }
-    ));
-
-    // A mirror's depot set for the same game can shift between fetches (region/DLC depots come
-    // and go) - a prior add's rows for a depot the current bundle no longer lists never got
-    // removed, since the ensure_* calls below only ever add/overwrite rows the NEW bundle names.
-    // Steam still tries to download every depot id its own AdditionalDepots config carries,
-    // whether or not we still have a key for it - a stale, keyless row is exactly a "content is
-    // encrypted"/"Missing decryption key" failure waiting to happen, confirmed directly against
-    // Jack's machine: Onimusha's config.yaml carried AdditionalDepots rows for 3 depot ids the
-    // live bundle fetch no longer mentions anywhere, with no matching DecryptionKeys entry at
-    // all. Prune every such orphan, tagged with this exact game name, before writing fresh ones.
-    let keep_depot_ids: std::collections::HashSet<u64> = bundle
-        .decryption_keys
-        .keys()
-        .chain(bundle.manifest_ids.keys())
-        .chain(real_apps.iter())
-        .copied()
-        .chain(std::iter::once(appid))
-        .collect();
     let mut pruned_depot_ids: Vec<String> = Vec::new();
     let mut pruned_manifest_pairs: Vec<(String, String)> = Vec::new();
     for section in ["AdditionalDepots", "DecryptionKeys", "ManifestIds"] {
         loop {
-            let Some(header) = section_header_index(&lines, section) else { break };
-            let end = block_end(&lines, header);
+            let Some(header) = section_header_index(lines, section) else { break };
+            let end = block_end(lines, header);
             let mut i = header + 1;
             let mut found = None;
             while i < end.min(lines.len()) {
@@ -735,16 +732,141 @@ pub fn add_bundle_native(
             lines.remove(i);
         }
     }
-    if !pruned_depot_ids.is_empty() || !pruned_manifest_pairs.is_empty() {
+
+    let mut added = 0usize;
+    if ensure_list_entry(lines, "AdditionalApps", appid, &entry_name(appid)) {
+        added += 1;
+    }
+    if package_capable && ensure_list_entry(lines, "AdditionalPackageApps", appid, &entry_name(appid)) {
+        added += 1;
+    }
+    ensure_scalar_yes(lines, "UseWhitelist");
+    for a in real_apps {
+        if ensure_list_entry(lines, "AppIds", *a, &entry_name(*a)) {
+            added += 1;
+        }
+    }
+    for depot in bundle.decryption_keys.keys() {
+        if *depot != appid && ensure_list_entry(lines, "AdditionalDepots", *depot, &entry_name(*depot)) {
+            added += 1;
+        }
+    }
+    for (depot, key) in &bundle.decryption_keys {
+        if ensure_map_entry(lines, "DecryptionKeys", *depot, &format!("\"{key}\" # {}", entry_name(*depot))) {
+            added += 1;
+        }
+    }
+    for (depot, manifest) in &bundle.manifest_ids {
+        if ensure_map_entry(lines, "ManifestIds", *depot, &format!("{manifest} # {}", entry_name(*depot))) {
+            added += 1;
+        }
+    }
+    for (app, token) in &bundle.app_tokens {
+        if ensure_map_entry(lines, "AppTokens", *app, &format!("{token} # {}", entry_name(*app))) {
+            added += 1;
+        }
+    }
+    for (dlc, dname) in &bundle.dlc_names {
+        if ensure_dlc_entry(lines, appid, *dlc, dname) {
+            added += 1;
+        }
+    }
+    (added, pruned_depot_ids, pruned_manifest_pairs)
+}
+
+pub fn add_bundle_native(
+    appid: u64,
+    name: &str,
+    lua_text: &str,
+    manifest_files: &[PathBuf],
+    steam_root: Option<&Path>,
+    log: &mut crate::applog::AddLog,
+) -> Result<String, String> {
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("SLSsteam config.yaml not found".to_string());
+    }
+    for p in &paths {
+        log.step(format!("config.yaml resolved at {}", p.display()));
+    }
+    let bundle = parse_lua(lua_text);
+    log.step(format!(
+        "lua parsed: {} app id(s), {} decryption key(s), {} manifest id(s), {} token(s), {} dlc(s)",
+        bundle.app_ids.len(),
+        bundle.decryption_keys.len(),
+        bundle.manifest_ids.len(),
+        bundle.app_tokens.len(),
+        bundle.dlc_names.len()
+    ));
+    if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
+        log.step("no addappid()/setdepotkey() calls found - aborting");
+        return Err("no addappid()/setdepotkey() calls found in this bundle".to_string());
+    }
+
+    let depot_ids: std::collections::HashSet<u64> = bundle
+        .manifest_ids
+        .keys()
+        .copied()
+        .chain(bundle.decryption_keys.keys().copied().filter(|id| *id != appid))
+        .collect();
+    let real_apps: Vec<u64> = if bundle.app_ids.is_empty() {
+        vec![appid]
+    } else {
+        bundle.app_ids.iter().copied().filter(|a| !depot_ids.contains(a) || *a == appid).collect()
+    };
+
+    let build_keys = steam_root.map(crate::sls_build::build_keys).unwrap_or_default();
+    let package_capable = build_keys.contains(&"AdditionalPackageApps");
+    log.step(format!(
+        "SLSsteam build: {} (private keys detected: {})",
+        if build_keys.is_empty() { "public / not found" } else { "private" },
+        if build_keys.is_empty() { "none".to_string() } else { build_keys.join(", ") }
+    ));
+
+    let keep_depot_ids: std::collections::HashSet<u64> = bundle
+        .decryption_keys
+        .keys()
+        .chain(bundle.manifest_ids.keys())
+        .chain(real_apps.iter())
+        .copied()
+        .chain(std::iter::once(appid))
+        .collect();
+
+    let mut total_added = 0usize;
+    let mut all_pruned_depots: Vec<String> = Vec::new();
+    let mut all_pruned_manifests: Vec<(String, String)> = Vec::new();
+    let mut pending_writes: Vec<(PathBuf, Vec<String>)> = Vec::new();
+
+    for path in &paths {
+        let mut lines = read_lines(path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let (file_added, pruned_depots, pruned_manifests) = apply_bundle_to_lines(
+            &mut lines,
+            appid,
+            name,
+            &bundle,
+            &real_apps,
+            &keep_depot_ids,
+            package_capable,
+        );
+        let pruned_any = !pruned_depots.is_empty() || !pruned_manifests.is_empty();
+        total_added += file_added;
+        all_pruned_depots.extend(pruned_depots);
+        all_pruned_manifests.extend(pruned_manifests);
+        if file_added > 0 || pruned_any {
+            pending_writes.push((path.clone(), lines));
+        }
+    }
+
+    if !all_pruned_depots.is_empty() || !all_pruned_manifests.is_empty() {
         log.step(format!(
             "pruned {} stale depot row(s) no longer in this bundle fetch",
-            pruned_depot_ids.len().max(pruned_manifest_pairs.len())
+            all_pruned_depots.len().max(all_pruned_manifests.len())
         ));
         if let Some(root) = steam_root {
-            if !pruned_depot_ids.is_empty() {
-                let _ = crate::vdf::remove_depot_keys(root, &pruned_depot_ids);
+            if !all_pruned_depots.is_empty() {
+                let _ = crate::vdf::remove_depot_keys(root, &all_pruned_depots);
             }
-            for (depot, manifest) in &pruned_manifest_pairs {
+            for (depot, manifest) in &all_pruned_manifests {
                 let filename = format!("{depot}_{manifest}.manifest");
                 for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
                     let _ = fs::remove_file(dir.join(&filename));
@@ -752,61 +874,11 @@ pub fn add_bundle_native(
             }
         }
     }
-
-    // only the one resolved game appid gets the ownership-override row - every other id the
-    // bundle names (variant/branch appids, DLC-like sub-apps) only ever goes in AppIds, exactly
-    // like paws' plan.py: dumping all of them into AdditionalApps/AdditionalPackageApps forces an
-    // owner-id override on ids that were never meant to carry one.
-    // writes AdditionalApps unconditionally, not instead-of AdditionalPackageApps: paws documents
-    // the latter as this build's preferred download path, but that's reverse-engineered knowledge
-    // about a different upstream build, not something confirmed against this exact SLSCrackSteam
-    // fork - confirmed live (2026-12-24) that AdditionalPackageApps alone left a fully-correct,
-    // fully-unlocked game (config.yaml/config.vdf/manifests/ticket all verified present, hook
-    // loaded, steam freshly restarted) completely invisible to Steam's own library search. the
-    // only real cost of also writing AdditionalApps is the owner-id override breaking downloads
-    // for a game already owned/shared - moot here since every game this app adds is unowned.
-    let mut added = 0usize;
-    if ensure_list_entry(&mut lines, "AdditionalApps", appid, &entry_name(appid)) {
-        added += 1;
-    }
     log.step(format!("ownership row for appid {appid} written to AdditionalApps"));
     if package_capable {
-        if ensure_list_entry(&mut lines, "AdditionalPackageApps", appid, &entry_name(appid)) {
-            added += 1;
-        }
         log.step("also written to AdditionalPackageApps (build supports it)");
     }
-    ensure_scalar_yes(&mut lines, "UseWhitelist");
-    for a in &real_apps {
-        if ensure_list_entry(&mut lines, "AppIds", *a, &entry_name(*a)) {
-            added += 1;
-        }
-    }
-    for depot in bundle.decryption_keys.keys() {
-        if *depot != appid && ensure_list_entry(&mut lines, "AdditionalDepots", *depot, &entry_name(*depot)) {
-            added += 1;
-        }
-    }
-    for (depot, key) in &bundle.decryption_keys {
-        if ensure_map_entry(&mut lines, "DecryptionKeys", *depot, &format!("\"{key}\" # {}", entry_name(*depot))) {
-            added += 1;
-        }
-    }
-    for (depot, manifest) in &bundle.manifest_ids {
-        if ensure_map_entry(&mut lines, "ManifestIds", *depot, &format!("{manifest} # {}", entry_name(*depot))) {
-            added += 1;
-        }
-    }
-    for (app, token) in &bundle.app_tokens {
-        if ensure_map_entry(&mut lines, "AppTokens", *app, &format!("{token} # {}", entry_name(*app))) {
-            added += 1;
-        }
-    }
-    for (dlc, dname) in &bundle.dlc_names {
-        if ensure_dlc_entry(&mut lines, appid, *dlc, dname) {
-            added += 1;
-        }
-    }
+    let added = total_added;
     log.step(format!("config.yaml: {added} new entr{} staged", if added == 1 { "y" } else { "ies" }));
 
     let mut copied = 0usize;
@@ -847,12 +919,12 @@ pub fn add_bundle_native(
         log.step("no steam install path given - skipped manifest copy and config.vdf injection");
     }
 
-    if added == 0 && copied == 0 {
+    if added == 0 && copied == 0 && pending_writes.is_empty() {
         log.step("nothing new - already added");
         return Ok("Already added.".to_string());
     }
-    if added > 0 {
-        write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+    for (path, lines) in &pending_writes {
+        write_lines(path, lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
     }
     log.step(format!("done: {added} config entries, {copied} manifest file(s)"));
     Ok(format!("Added ({added} config entries, {copied} manifest file(s))."))
@@ -957,11 +1029,8 @@ fn collect_section_names(lines: &[String]) -> Vec<String> {
 /// another still-added game keeps that other game's own name/appid as its comment, so it's never
 /// touched here. When `steam_root` is given, also clears the matching `config.vdf` depot keys and
 /// depotcache manifest files, same cleanup paws' own `apply_remove` does.
-pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, String> {
-    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-
-    let name = resolved_name(&lines, appid);
+fn remove_game_from_lines(lines: &mut Vec<String>, appid: u64) -> (u64, Vec<String>, Vec<(String, String)>) {
+    let name = resolved_name(lines, appid);
     let mut removed = 0u64;
 
     for section in [
@@ -976,11 +1045,11 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
         "AdditionalPackages",
         "DecryptionKeys",
     ] {
-        removed += remove_id_from_list(&mut lines, section, appid);
+        removed += remove_id_from_list(lines, section, appid);
     }
 
-    if let Some(header) = section_header_index(&lines, "DlcData") {
-        let end = block_end(&lines, header);
+    if let Some(header) = section_header_index(lines, "DlcData") {
+        let end = block_end(lines, header);
         let key = format!("{appid}:");
         if let Some(at) = lines[header + 1..end].iter().position(|l| l.trim_start() == key).map(|p| p + header + 1) {
             let mut child_end = at + 1;
@@ -996,14 +1065,14 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
     let mut manifest_pairs: Vec<(String, String)> = Vec::new();
     let appid_str = appid.to_string();
     let matches_comment = |c: &str| c == appid_str.as_str() || name.as_deref() == Some(c);
-    for section in collect_section_names(&lines) {
+    for section in collect_section_names(lines) {
         if section == "DlcData" {
             continue; // nested per-appid structure, already handled above by exact key match
         }
         let is_depot_section = matches!(section.as_str(), "DecryptionKeys" | "ManifestIds" | "AdditionalDepots");
         loop {
-            let Some(header) = section_header_index(&lines, &section) else { break };
-            let end = block_end(&lines, header);
+            let Some(header) = section_header_index(lines, &section) else { break };
+            let end = block_end(lines, header);
             let mut i = header + 1;
             let mut found = None;
             while i < end.min(lines.len()) {
@@ -1030,16 +1099,39 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
         }
     }
 
-    if removed == 0 {
+    (removed, depot_ids, manifest_pairs)
+}
+
+pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, String> {
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("SLSsteam config.yaml not found".to_string());
+    }
+
+    let mut total_removed = 0u64;
+    let mut all_depots: Vec<String> = Vec::new();
+    let mut all_manifests: Vec<(String, String)> = Vec::new();
+
+    for path in paths {
+        let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let (removed, depots, manifests) = remove_game_from_lines(&mut lines, appid);
+        if removed > 0 {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+            total_removed += removed;
+            all_depots.extend(depots);
+            all_manifests.extend(manifests);
+        }
+    }
+
+    if total_removed == 0 {
         return Ok(0);
     }
-    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
 
     if let Some(root) = steam_root {
-        if !depot_ids.is_empty() {
-            let _ = crate::vdf::remove_depot_keys(root, &depot_ids);
+        if !all_depots.is_empty() {
+            let _ = crate::vdf::remove_depot_keys(root, &all_depots);
         }
-        for (depot, manifest) in &manifest_pairs {
+        for (depot, manifest) in &all_manifests {
             let filename = format!("{depot}_{manifest}.manifest");
             for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
                 let _ = fs::remove_file(dir.join(&filename));
@@ -1047,7 +1139,7 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
         }
     }
 
-    Ok(removed)
+    Ok(total_removed)
 }
 
 /// Sweeps every game's config at once for the same orphan-row pattern `add_bundle_native` now
@@ -1057,13 +1149,10 @@ pub fn remove_game_native(appid: u64, steam_root: Option<&Path>) -> Result<u64, 
 /// decryption key" in the download queue. Rows added before the prune fix existed need a one-time
 /// sweep; this is that sweep, exposed as a Settings button since it covers every game in one pass
 /// rather than only the one being re-added right now.
-pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, String> {
-    let path = find_config_path().ok_or_else(|| "SLSsteam config.yaml not found".to_string())?;
-    let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
-
-    let dk_ids: std::collections::HashSet<u64> = section_header_index(&lines, "DecryptionKeys")
+fn fix_content_encrypted_in_lines(lines: &mut Vec<String>) -> (usize, Vec<String>, Vec<(String, String)>) {
+    let dk_ids: std::collections::HashSet<u64> = section_header_index(lines, "DecryptionKeys")
         .map(|header| {
-            let end = block_end(&lines, header);
+            let end = block_end(lines, header);
             lines[header + 1..end].iter().filter_map(|l| row_key(l)).filter_map(|k| k.parse().ok()).collect()
         })
         .unwrap_or_default();
@@ -1074,8 +1163,8 @@ pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, Str
 
     for section in ["AdditionalDepots", "ManifestIds"] {
         loop {
-            let Some(header) = section_header_index(&lines, section) else { break };
-            let end = block_end(&lines, header);
+            let Some(header) = section_header_index(lines, section) else { break };
+            let end = block_end(lines, header);
             let mut i = header + 1;
             let mut found = None;
             while i < end.min(lines.len()) {
@@ -1102,16 +1191,39 @@ pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, Str
         }
     }
 
-    if removed == 0 {
+    (removed, depot_ids, manifest_pairs)
+}
+
+pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, String> {
+    let paths = find_all_config_paths();
+    if paths.is_empty() {
+        return Err("SLSsteam config.yaml not found".to_string());
+    }
+
+    let mut total_removed = 0usize;
+    let mut all_depots: Vec<String> = Vec::new();
+    let mut all_manifests: Vec<(String, String)> = Vec::new();
+
+    for path in paths {
+        let mut lines = read_lines(&path).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        let (removed, depots, manifests) = fix_content_encrypted_in_lines(&mut lines);
+        if removed > 0 {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+            total_removed += removed;
+            all_depots.extend(depots);
+            all_manifests.extend(manifests);
+        }
+    }
+
+    if total_removed == 0 {
         return Ok(0);
     }
-    write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
 
     if let Some(root) = steam_root {
-        if !depot_ids.is_empty() {
-            let _ = crate::vdf::remove_depot_keys(root, &depot_ids);
+        if !all_depots.is_empty() {
+            let _ = crate::vdf::remove_depot_keys(root, &all_depots);
         }
-        for (depot, manifest) in &manifest_pairs {
+        for (depot, manifest) in &all_manifests {
             let filename = format!("{depot}_{manifest}.manifest");
             for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
                 let _ = fs::remove_file(dir.join(&filename));
@@ -1119,7 +1231,7 @@ pub fn fix_content_encrypted_all(steam_root: Option<&Path>) -> Result<usize, Str
         }
     }
 
-    Ok(removed)
+    Ok(total_removed)
 }
 
 pub fn has_game_native(appid: u64) -> Option<bool> {
