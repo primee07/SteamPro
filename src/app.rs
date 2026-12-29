@@ -14,7 +14,7 @@ use crate::store;
 use crate::theme;
 use crate::ui;
 
-pub const APP_VERSION: &str = "1.1";
+pub const APP_VERSION: &str = "1.1.1";
 pub const HERO_W: u32 = 1280;
 pub const CAPSULE_W: u32 = 520;
 pub const THUMB_W: u32 = 640;
@@ -351,7 +351,7 @@ impl SteamBro {
     }
 
     pub fn open_buy_key_link(&mut self, ctx: &mut Context) {
-        if let Err(e) = crate::http::open_external("https://discord.gg/vhemXahBXM") {
+        if let Err(e) = crate::http::open_external("https://discord.gg/C57QEdfTUM") {
             ctx.toast(Some(Icon::Warning), e);
         }
     }

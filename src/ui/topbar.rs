@@ -1899,7 +1899,7 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
             close = true;
         }
 
-        let buy_l = ui.layout_text("Buy an API key: discord.gg/vhemXahBXM", &TextStyle::new(11.5).weight(Weight::Medium));
+        let buy_l = ui.layout_text("Buy an API key: discord.gg/C57QEdfTUM", &TextStyle::new(11.5).weight(Weight::Medium));
         let buy_r = rect(card_r.min.x + 20.0, card_r.min.y + 168.0, buy_l.size.x + 8.0, buy_l.size.y + 6.0);
         let buy_resp = ui.interact(ui.make_id("akm-buy-link"), buy_r, Sense::Click);
         if buy_resp.hovered {
