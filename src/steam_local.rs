@@ -655,15 +655,20 @@ struct BundleFetch {
 /// the server's per-hwid monthly download limit from 20 to 100 - the key is only ever checked
 /// read-only here, never consumed, same as the separate ticket-budget check.
 fn fetch_game_bundle(appid: u64, api_key: Option<&str>) -> Result<BundleFetch, String> {
-    let key_part = match api_key {
-        Some(k) if !k.trim().is_empty() => format!(",\"apiKey\":\"{}\"", k.trim().replace('"', "")),
-        _ => String::new(),
+    let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let key_part = match trimmed_key {
+        Some(k) => format!(",\"apiKey\":\"{}\"", k.replace('"', "")),
+        None => String::new(),
     };
+    let mut headers_out: Vec<(&str, &str)> = Vec::new();
+    if let Some(k) = trimmed_key {
+        headers_out.push(("x-api-key", k));
+    }
     let body = format!("{{\"appid\":\"{appid}\",\"hwid\":\"{}\"{key_part}}}", machine_hwid());
     let (data, headers) = crate::http::post_capturing_headers(
         VESPER_SLS_LUA_ENDPOINT,
         "SteamBro/1.0.7",
-        &[],
+        &headers_out,
         body.as_bytes(),
         60,
         64 * 1024 * 1024,
@@ -732,7 +737,8 @@ pub fn add_game_via_paws(appid: u64, game_name: &str, api_key: Option<&str>) -> 
 }
 
 fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, log: &mut crate::applog::AddLog) -> Result<AddOutcome, String> {
-    log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors"));
+    let has_key = api_key.is_some_and(|k| !k.trim().is_empty());
+    log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors (api_key={has_key})"));
     let bundle = fetch_game_bundle(appid, api_key)?;
     let (data, ext) = (bundle.data, bundle.ext);
     log.step(format!("bundle fetched: {} byte(s), ext={ext}", data.len()));

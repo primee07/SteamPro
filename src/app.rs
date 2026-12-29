@@ -1146,9 +1146,17 @@ impl SteamBro {
                 if let Err(e) = &result
                     && self.state.api_key.is_some()
                 {
-                    self.state.api_key = None;
-                    self.state.save();
-                    ctx.toast(Some(Icon::Warning), format!("Your API key is no longer valid ({e}) - removed."));
+                    let lower = e.to_ascii_lowercase();
+                    let is_auth_dead = lower.contains("401")
+                        || lower.contains("403")
+                        || lower.contains("invalid")
+                        || lower.contains("revoked")
+                        || lower.contains("expired");
+                    if is_auth_dead {
+                        self.state.api_key = None;
+                        self.state.save();
+                        ctx.toast(Some(Icon::Warning), format!("Your API key is no longer valid ({e}) - removed."));
+                    }
                 }
                 self.key_status = Some(result);
             }
