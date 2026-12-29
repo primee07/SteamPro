@@ -69,6 +69,10 @@ pub enum Event {
         appid: u64,
         result: Result<u64, String>,
     },
+    TicketFetchFinished {
+        appid: u64,
+        result: Result<String, String>,
+    },
     PawsStatus {
         appid: u64,
         installed: bool,
@@ -361,24 +365,17 @@ pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<Strin
             let outcome = crate::steam_local::add_game_via_paws(appid, &name, api_key.as_deref(), discord_token.as_deref());
             match outcome {
                 Ok(o) => {
-                    let msg = match &api_key {
-                        Some(key) => match crate::tickets::fetch_and_install(appid, key) {
-                            Ok(t) => format!("{} {t}", o.message),
-                            Err(e) => format!("{} (ticket not installed: {e})", o.message),
-                        },
-                        None => o.message,
-                    };
                     // the hook itself watches config.yaml and restarts Steam the moment it
                     // changes (confirmed in its own source, config.cpp's triggerLoaderRestart) -
                     // restarting it again here raced that and showed up as Steam visibly
                     // bouncing twice. only step in when Steam isn't running at all, since
                     // nothing is watching the file in that case.
                     let msg = if crate::steam_local::is_steam_running() {
-                        msg
+                        o.message
                     } else {
                         match crate::steam_local::launch_steam(&steam_path) {
-                            Ok(_) => format!("{msg} Started Steam to apply it."),
-                            Err(e) => format!("{msg} (couldn't start Steam: {e})"),
+                            Ok(_) => format!("{} Started Steam to apply it.", o.message),
+                            Err(e) => format!("{} (couldn't start Steam: {e})", o.message),
                         }
                     };
                     (Ok(msg), o.downloads_remaining, o.key_invalid)
@@ -390,6 +387,26 @@ pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<Strin
             (Err("internal error while adding (see steambro.log)".to_string()), None, false)
         });
         em.emit(Event::PawsAddFinished { appid, result, downloads_remaining, key_invalid });
+    });
+}
+
+/// Mints and installs the game's ticket pair separately from `spawn_paws_add`, so the slow part
+/// (the bot's pooled-account login/ownership check) never blocks the "Added" status the lua/
+/// manifest write already earned. Restarts Steam again once the ticket lands, since the hook's
+/// own config.yaml-triggered restart (or the `spawn_paws_add` one) already happened before this
+/// finishes and wouldn't have picked up a ticket that wasn't installed yet.
+pub fn spawn_ticket_fetch(net: &Net, appid: u64, api_key: String, steam_path: std::path::PathBuf) {
+    net.api(move |em| {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::tickets::fetch_and_install(appid, &api_key)))
+            .unwrap_or_else(|_| Err("internal error while fetching ticket (see steambro.log)".to_string()));
+        if outcome.is_ok() {
+            if crate::steam_local::is_steam_running() {
+                let _ = crate::steam_local::restart_steam(&steam_path);
+            } else {
+                let _ = crate::steam_local::launch_steam(&steam_path);
+            }
+        }
+        em.emit(Event::TicketFetchFinished { appid, result: outcome });
     });
 }
 

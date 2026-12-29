@@ -14,7 +14,7 @@ use crate::store;
 use crate::theme;
 use crate::ui;
 
-pub const APP_VERSION: &str = "1.1.2";
+pub const APP_VERSION: &str = "1.1.4";
 pub const HERO_W: u32 = 1280;
 pub const CAPSULE_W: u32 = 520;
 pub const THUMB_W: u32 = 640;
@@ -610,6 +610,12 @@ impl SteamBro {
         let discord_token = self.state.discord_access_token.clone().filter(|t| !t.trim().is_empty());
         if let Some(net) = &self.net {
             net::spawn_paws_add(net, appid, name.to_string(), api_key.clone(), discord_token, self.steam_path());
+            // Runs alongside the lua/manifest add instead of after it - the ticket mint (the bot's
+            // pooled-account login/ownership check) is the slow part, and "Added" shouldn't wait
+            // on it. TicketFetchFinished restarts Steam again once the ticket actually lands.
+            if let Some(key) = api_key.clone() {
+                net::spawn_ticket_fetch(net, appid, key, self.steam_path());
+            }
         }
         let msg = if api_key.is_some() {
             format!("Fetching bundle & ticket, adding ({appid})…")
@@ -1203,6 +1209,12 @@ impl SteamBro {
                         self.paws_error_appid = Some(appid);
                         ctx.toast(Some(Icon::Warning), e);
                     }
+                }
+            }
+            Event::TicketFetchFinished { appid, result } => {
+                match result {
+                    Ok(msg) => ctx.toast(Some(Icon::Check), format!("{msg} Restarted Steam to apply it.")),
+                    Err(e) => ctx.toast(Some(Icon::Warning), format!("Ticket not installed for {appid}: {e}")),
                 }
             }
             Event::PawsRemoveFinished { appid, result } => {
