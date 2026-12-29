@@ -654,7 +654,7 @@ struct BundleFetch {
 /// depot key with no manifest to go with it, even for AAA releases). `api_key`, if given, raises
 /// the server's per-hwid monthly download limit from 20 to 100 - the key is only ever checked
 /// read-only here, never consumed, same as the separate ticket-budget check.
-fn fetch_game_bundle(appid: u64, api_key: Option<&str>, discord_token: Option<&str>) -> Result<BundleFetch, String> {
+fn fetch_game_bundle(appid: u64, api_key: Option<&str>, discord_token: Option<&str>, log: &mut crate::applog::AddLog) -> Result<BundleFetch, String> {
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let key_part = match trimmed_key {
         Some(k) => format!(",\"apiKey\":\"{}\"", k.replace('"', "")),
@@ -668,17 +668,32 @@ fn fetch_game_bundle(appid: u64, api_key: Option<&str>, discord_token: Option<&s
     if let Some(t) = trimmed_token {
         headers_out.push(("x-discord-token", t));
     }
-    let body = format!("{{\"appid\":\"{appid}\",\"hwid\":\"{}\"{key_part}}}", machine_hwid());
-    let (data, headers) = crate::http::post_capturing_headers(
+    let hwid = machine_hwid();
+    let body = format!("{{\"appid\":\"{appid}\",\"hwid\":\"{hwid}\"{key_part}}}");
+    log.step(format!(
+        "sls-lua request: hwid={hwid} has_api_key={} has_discord_token={}",
+        trimmed_key.is_some(), trimmed_token.is_some()
+    ));
+    let fetch_result = crate::http::post_capturing_headers(
         VESPER_SLS_LUA_ENDPOINT,
         "SteamBro/1.0.7",
         &headers_out,
         body.as_bytes(),
         60,
         64 * 1024 * 1024,
-        &["X-Downloads-Remaining", "X-Key-Invalid"],
-    )
-    .map_err(|e| parse_error_json(&e).0)?;
+        &["X-Downloads-Remaining", "X-Downloads-Limit", "X-Key-Invalid"],
+    );
+    let (data, headers) = match fetch_result {
+        Ok(v) => v,
+        Err(e) => {
+            log.step(format!("sls-lua raw error response: {e}"));
+            return Err(parse_error_json(&e).0);
+        }
+    };
+    log.step(format!(
+        "sls-lua response headers: remaining={:?} limit={:?} key_invalid={:?}",
+        headers.get("X-Downloads-Remaining"), headers.get("X-Downloads-Limit"), headers.get("X-Key-Invalid")
+    ));
     let offset = data
         .windows(4)
         .position(|w| w == b"PK\x03\x04")
@@ -743,7 +758,7 @@ pub fn add_game_via_paws(appid: u64, game_name: &str, api_key: Option<&str>, dis
 fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, discord_token: Option<&str>, log: &mut crate::applog::AddLog) -> Result<AddOutcome, String> {
     let has_key = api_key.is_some_and(|k| !k.trim().is_empty());
     log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors (api_key={has_key})"));
-    let bundle = fetch_game_bundle(appid, api_key, discord_token)?;
+    let bundle = fetch_game_bundle(appid, api_key, discord_token, log)?;
     let (data, ext) = (bundle.data, bundle.ext);
     log.step(format!("bundle fetched: {} byte(s), ext={ext}", data.len()));
     if let Some(remaining) = bundle.downloads_remaining {
