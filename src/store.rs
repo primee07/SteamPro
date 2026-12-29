@@ -52,6 +52,42 @@ pub enum PerfMode {
     Off,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DiscordProfile {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub banner_url: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<u32>,
+    #[serde(default)]
+    pub public_flags: u64,
+    #[serde(default)]
+    pub clan_tag: Option<String>,
+}
+
+impl DiscordProfile {
+    pub fn display_name(&self) -> &str {
+        self.global_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.username)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileMode {
+    #[default]
+    Steam,
+    Discord,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -67,6 +103,10 @@ pub struct State {
     /// SteamID64 of the local Steam account selected in the profile switcher.
     #[serde(default)]
     pub active_steamid: Option<String>,
+    #[serde(default)]
+    pub discord_profile: Option<DiscordProfile>,
+    #[serde(default)]
+    pub profile_mode: ProfileMode,
 }
 
 const STATE_FILE: &str = "state.json";

@@ -552,14 +552,28 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
             app.minimize_window();
         }
 
+        let use_discord = app.state.profile_mode == crate::store::ProfileMode::Discord
+            && app.state.discord_profile.is_some();
         let active = app.active_account().cloned();
-        let profile_name = active
-            .as_ref()
-            .map(|a| a.display_name().to_string())
-            .unwrap_or_else(|| "Not signed in".to_string());
-        let avatar_img = active
-            .as_ref()
-            .and_then(|a| app.avatar_img_for(&a.steamid64));
+        let profile_name = if use_discord {
+            app.state
+                .discord_profile
+                .as_ref()
+                .map(|d| d.display_name().to_string())
+                .unwrap_or_else(|| "Discord".to_string())
+        } else {
+            active
+                .as_ref()
+                .map(|a| a.display_name().to_string())
+                .unwrap_or_else(|| "Not signed in".to_string())
+        };
+        let avatar_img = if use_discord {
+            app.discord_avatar_img()
+        } else {
+            active
+                .as_ref()
+                .and_then(|a| app.avatar_img_for(&a.steamid64))
+        };
 
         let chip_right = min_r.min.x - 10.0;
         let chip_left_limit = sbtn_r.max.x + 12.0;
@@ -884,7 +898,7 @@ fn search_recent_games_popup(
     }
 }
 
-fn paint_avatar(p: &mut Painter, r: Rect, img: Option<Img>) {
+pub(crate) fn paint_avatar(p: &mut Painter, r: Rect, img: Option<Img>) {
     let mask = p.add_mask(r, Corner::Capsule, false, Feather::default());
     p.with_mask(mask, |p| match img {
         Some(i) if i.w > 0 && i.h > 0 => {
@@ -1148,20 +1162,31 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
 
     let accounts = app.local_accounts.clone();
     let active_id = app.active_steamid.clone();
+    let is_discord_mode = app.state.profile_mode == crate::store::ProfileMode::Discord;
+    let discord_prof = app.state.discord_profile.clone();
 
     let anchor = app.profile_chip_rect.unwrap_or_else(|| {
         rect(screen.max.x - 72.0, 12.0, 44.0, 32.0)
     });
-    let panel_w = 276.0;
+    let panel_w = 284.0;
     let panel_x = (anchor.max.x - panel_w)
         .clamp(8.0, (screen.max.x - panel_w - 8.0).max(8.0));
     let panel_y = TOPBAR_H + 6.0 - (1.0 - pop) * 10.0;
     let header_h = 46.0;
     let footer_h = 46.0;
     let max_panel_h = (screen.max.y - panel_y - 12.0).max(140.0);
-    let list_h = (accounts.len().max(1) as f32 * 50.0)
-        .clamp(52.0, 260.0)
-        .min((max_panel_h - header_h - footer_h - 12.0).max(48.0));
+    let list_h = if is_discord_mode {
+        if let Some(_) = discord_prof.as_ref() {
+            let has_act = app.discord_presence.as_ref().is_some_and(|p| p.activity_name.is_some());
+            if has_act { 246.0 } else { 190.0 }
+        } else {
+            118.0
+        }
+    } else {
+        (accounts.len().max(1) as f32 * 50.0)
+            .clamp(52.0, 260.0)
+            .min((max_panel_h - header_h - footer_h - 12.0).max(48.0))
+    };
     let panel_h = header_h + list_h + footer_h + 14.0;
     let base_r = rect(panel_x, panel_y, panel_w, panel_h);
     let panel_r = Rect::from_center_size(base_r.center(), base_r.size() * (0.95 + 0.05 * pop));
@@ -1170,12 +1195,33 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
     if interactive {
         let _ = ui.interact(ui.make_id("pfm-block"), panel_r, Sense::Hover);
     }
+
+    let sw_lbl = if is_discord_mode { "⇄ Steam" } else { "⇄ Discord" };
+    let sw_l = ui.layout_text(sw_lbl, &TextStyle::new(9.8).weight(Weight::Bold));
+    let sw_w = sw_l.size.x + 16.0;
+    let sw_h = 20.0;
+    let cy_hdr = panel_r.min.y + header_h * 0.5 + 2.0;
+    let sw_r = rect(panel_r.max.x - 12.0 - sw_w, cy_hdr - sw_h * 0.5, sw_w, sw_h);
+    let sw_resp = if interactive {
+        let r = ui
+            .interact(ui.make_id("pfm-mode-switch"), sw_r, Sense::Click)
+            .on_hover_text(&mut ui, if is_discord_mode { "Switch to Steam Accounts" } else { "Switch to Discord Profile" });
+        if r.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        Some(r)
+    } else {
+        None
+    };
+    let swhov = ui.ctx.animate(
+        Id::new("pfm-sw-hov"),
+        if sw_resp.as_ref().is_some_and(|r| r.hovered) { 1.0 } else { 0.0 },
+        widgets::snappy(),
+    );
+
     {
-        let title_l = ui.layout_text("Steam Accounts", &TextStyle::new(12.5).weight(Weight::Bold));
-        let count_l = ui.layout_text(
-            &format!("{} local", accounts.len()),
-            &TextStyle::new(9.5).weight(Weight::Bold),
-        );
+        let title_str = if is_discord_mode { "Discord Profile" } else { "Steam Accounts" };
+        let title_l = ui.layout_text(title_str, &TextStyle::new(12.5).weight(Weight::Bold));
         let mut p = ui.painter();
         p.opacity = pop;
         p.gradient(
@@ -1192,28 +1238,35 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
         );
         p.stroke(panel_r.shrink(0.5), Corner::Radius(12.0), 1.0, Color::white(0.15));
         let tx = panel_r.min.x + 14.0;
-        let cy = panel_r.min.y + header_h * 0.5 + 2.0;
-        p.icon(vec2(tx + 7.0, cy), 14.0, Icon::User, Color::WHITE);
-        p.text(vec2(tx + 22.0, cy - title_l.size.y * 0.5), &title_l, theme::TEXT_WHITE);
-        if !accounts.is_empty() {
-            widgets::paint_pill(
-                &mut p,
-                panel_r.max.x - 12.0 - count_l.size.x - 14.0,
-                cy - 9.0,
-                18.0,
-                &count_l,
-                7.0,
-                Corner::Radius(5.0),
-                Color::white(0.08),
-                Color::white(0.15),
-                theme::TEXT_SOFT,
-            );
-        }
+        p.icon(vec2(tx + 7.0, cy_hdr), 14.0, Icon::User, Color::WHITE);
+        p.text(vec2(tx + 22.0, cy_hdr - title_l.size.y * 0.5), &title_l, theme::TEXT_WHITE);
+
+        widgets::paint_pill(
+            &mut p,
+            sw_r.min.x,
+            sw_r.min.y,
+            sw_h,
+            &sw_l,
+            8.0,
+            Corner::Radius(6.0),
+            Color::white(0.08 + 0.08 * swhov),
+            Color::white(0.15 + 0.16 * swhov),
+            theme::TEXT_SOFT.lerp(theme::TEXT_WHITE, swhov),
+        );
+
         p.fill(
             rect(panel_r.min.x + 12.0, panel_r.min.y + header_h - 4.0, panel_r.width() - 24.0, 1.0),
             0.0,
             theme::HAIRLINE,
         );
+    }
+
+    if sw_resp.is_some_and(|r| r.clicked()) {
+        app.set_profile_mode(if is_discord_mode {
+            crate::store::ProfileMode::Steam
+        } else {
+            crate::store::ProfileMode::Discord
+        });
     }
 
     let list_r = rect(
@@ -1222,7 +1275,169 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
         panel_r.width() - 8.0,
         list_h,
     );
-    if accounts.is_empty() {
+    if is_discord_mode {
+        if let Some(dc) = discord_prof.as_ref() {
+            if interactive {
+                let now = ui.ctx.time;
+                app.refresh_discord_presence(now);
+            }
+            let av = app.discord_avatar_img();
+            let banner = app.discord_banner_img();
+            let pres = app.discord_presence.clone();
+            let card_r = rect(
+                list_r.min.x + 8.0,
+                list_r.min.y + 6.0,
+                list_r.width() - 16.0,
+                list_r.height() - 12.0,
+            );
+            let banner_h = 64.0;
+            let banner_r = rect(card_r.min.x, card_r.min.y, card_r.width(), banner_h);
+            let name_txt = widgets::truncate(&mut ui.ctx, dc.display_name(), 14.5, Weight::Bold, (card_r.width() - 28.0).max(60.0));
+            let sub_str = format!("@{}", dc.username);
+            let sub_txt = widgets::truncate(&mut ui.ctx, &sub_str, 11.2, Weight::Medium, (card_r.width() - 110.0).max(40.0));
+            let name_l = ui.layout_text(&name_txt, &TextStyle::new(14.5).weight(Weight::Bold));
+            let sub_l = ui.layout_text(&sub_txt, &TextStyle::new(11.2).weight(Weight::Medium));
+            let tag_l = dc.clan_tag.as_ref().map(|t| {
+                ui.layout_text(t, &TextStyle::new(9.5).weight(Weight::Bold))
+            });
+            let id_l = ui.layout_text(&format!("ID {}", dc.id), &TextStyle::new(9.5).weight(Weight::Semibold).mono());
+            let custom_l = pres.as_ref().and_then(|pr| pr.custom_status.as_ref()).map(|cs| {
+                let fit = widgets::truncate(&mut ui.ctx, cs, 10.2, Weight::Medium, (card_r.width() - 116.0).max(60.0));
+                ui.layout_text(&fit, &TextStyle::new(10.2).weight(Weight::Medium))
+            });
+            let act_layouts = pres.as_ref().and_then(|pr| {
+                let name = pr.activity_name.as_ref()?;
+                let kind = pr.activity_kind.as_deref().unwrap_or("Active in");
+                let head = format!("{kind} {name}");
+                let head_fit = widgets::truncate(&mut ui.ctx, &head, 10.5, Weight::Bold, (card_r.width() - 44.0).max(60.0));
+                let sub = match (&pr.activity_details, &pr.activity_state) {
+                    (Some(d), Some(s)) => format!("{d} — {s}"),
+                    (Some(d), None) => d.clone(),
+                    (None, Some(s)) => s.clone(),
+                    (None, None) => String::new(),
+                };
+                let sub_fit = widgets::truncate(&mut ui.ctx, &sub, 10.0, Weight::Regular, (card_r.width() - 44.0).max(60.0));
+                Some((
+                    ui.layout_text(&head_fit, &TextStyle::new(10.5).weight(Weight::Bold)),
+                    if sub_fit.is_empty() { None } else { Some(ui.layout_text(&sub_fit, &TextStyle::new(10.0))) },
+                ))
+            });
+
+            let mut p = ui.painter();
+            p.opacity = pop;
+            p.fill(card_r, Corner::Radius(11.0), Color::rgba(0.042, 0.044, 0.052, 0.96));
+
+            // Banner clipped to card's top rounded corners (dark theme fallback instead of blue)
+            let card_mask = p.add_mask(card_r, Corner::Radius(11.0), false, Feather::default());
+            p.with_mask(card_mask, |p| {
+                if let Some(bimg) = banner && bimg.w > 0 && bimg.h > 0 {
+                    let uv = theme::cover_uv_px(bimg.w, bimg.h, banner_r.width(), banner_r.height());
+                    p.image(banner_r, 0.0, bimg.id, uv, Color::WHITE);
+                } else if let Some(c) = dc.accent_color {
+                    let accent = Color::hex(c);
+                    p.gradient(
+                        banner_r,
+                        0.0,
+                        accent.lerp(Color::hex(0x0B0C10), 0.25),
+                        accent.lerp(Color::hex(0x07080B), 0.65),
+                        vec2(0.0, 1.0),
+                    );
+                } else {
+                    p.gradient(
+                        banner_r,
+                        0.0,
+                        Color::rgba(0.11, 0.115, 0.135, 1.0),
+                        Color::rgba(0.055, 0.058, 0.068, 1.0),
+                        vec2(0.0, 1.0),
+                    );
+                }
+            });
+            p.stroke(card_r.shrink(0.5), Corner::Radius(11.0), 1.0, Color::white(0.13));
+
+            // Overlapping avatar with dark cutout ring + live status dot
+            let av_size = 56.0;
+            let av_r = rect(card_r.min.x + 14.0, banner_r.max.y - av_size * 0.52, av_size, av_size);
+            let ring_r = av_r.expand(3.5);
+            p.fill(ring_r, Corner::Capsule, Color::rgba(0.042, 0.044, 0.052, 1.0));
+            paint_avatar(&mut p, av_r, av);
+            let dot_col = match pres.as_ref().map(|pr| pr.status.as_str()) {
+                Some("idle") => Color::hex(0xF0B232),
+                Some("dnd") => theme::DANGER_BRIGHT,
+                Some("offline") => theme::TEXT_DIM,
+                _ => theme::SALE_BRIGHT,
+            };
+            let dot_c = vec2(av_r.max.x - 8.0, av_r.max.y - 8.0);
+            p.fill(Rect::from_center_size(dot_c, vec2(15.0, 15.0)), Corner::Capsule, Color::rgba(0.042, 0.044, 0.052, 1.0));
+            p.fill(Rect::from_center_size(dot_c, vec2(10.0, 10.0)), Corner::Capsule, dot_col);
+
+            // Optional custom status bubble to the right of avatar
+            if let Some(cl) = &custom_l {
+                let bub_w = (cl.size.x + 18.0).min((card_r.max.x - av_r.max.x - 18.0).max(60.0));
+                let bub_r = rect(av_r.max.x + 10.0, banner_r.max.y + 4.0, bub_w, 24.0);
+                p.fill(bub_r, Corner::Radius(8.0), Color::white(0.065));
+                p.stroke(bub_r.shrink(0.5), Corner::Radius(8.0), 1.0, Color::white(0.12));
+                p.text(vec2(bub_r.min.x + 9.0, bub_r.center().y - cl.size.y * 0.5), cl, theme::TEXT_SOFT);
+            }
+
+            // Name, @username + Server Tag, and ID/activity
+            let tx = card_r.min.x + 14.0;
+            let name_y = av_r.max.y + 8.0;
+            p.text(vec2(tx, name_y), &name_l, theme::TEXT_WHITE);
+            let sub_y = name_y + name_l.size.y + 3.0;
+            p.text(vec2(tx, sub_y), &sub_l, theme::TEXT_SOFT);
+            if let Some(tl) = &tag_l {
+                widgets::paint_pill(
+                    &mut p,
+                    tx + sub_l.size.x + 8.0,
+                    sub_y - 1.0,
+                    17.0,
+                    tl,
+                    6.0,
+                    Corner::Radius(5.0),
+                    Color::white(0.08),
+                    Color::white(0.16),
+                    theme::TEXT_SOFT,
+                );
+            }
+            let badge_y = sub_y + sub_l.size.y + 8.0;
+            widgets::paint_pill(
+                &mut p,
+                tx,
+                badge_y,
+                18.0,
+                &id_l,
+                7.0,
+                Corner::Radius(5.0),
+                Color::white(0.06),
+                Color::white(0.13),
+                theme::TEXT_DIM,
+            );
+            if let Some((head_l, sub_act)) = &act_layouts {
+                let act_r = rect(tx, badge_y + 24.0, card_r.width() - 28.0, 44.0);
+                p.fill(act_r, Corner::Radius(8.0), Color::white(0.05));
+                p.stroke(act_r.shrink(0.5), Corner::Radius(8.0), 1.0, Color::white(0.10));
+                p.text(vec2(act_r.min.x + 10.0, act_r.min.y + 8.0), head_l, theme::TEXT_WHITE);
+                if let Some(sl) = sub_act {
+                    p.text(vec2(act_r.min.x + 10.0, act_r.min.y + 24.0), sl, theme::TEXT_DIM);
+                }
+            }
+        } else {
+            let t1 = ui.layout_text(
+                "No Discord account linked",
+                &TextStyle::new(12.2).weight(Weight::Semibold),
+            );
+            let t2 = ui.layout_text(
+                "Link your Discord to sync your profile here.",
+                &TextStyle::new(10.5),
+            );
+            let mut p = ui.painter();
+            p.opacity = pop;
+            let cx = list_r.center().x;
+            let cy = list_r.center().y;
+            p.text(vec2(cx - t1.size.x * 0.5, cy - t1.size.y - 2.0), &t1, theme::TEXT_SOFT);
+            p.text(vec2(cx - t2.size.x * 0.5, cy + 4.0), &t2, theme::TEXT_DIM);
+        }
+    } else if accounts.is_empty() {
         let t1 = ui.layout_text(
             "No local Steam accounts found",
             &TextStyle::new(12.0).weight(Weight::Semibold),
@@ -1342,35 +1557,86 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
         let btn_w = (panel_r.width() - 24.0 - 8.0) * 0.5;
         let refresh_r = rect(panel_r.min.x + 12.0, foot_y + 4.0, btn_w, 32.0);
         let profile_r = rect(refresh_r.max.x + 8.0, foot_y + 4.0, btn_w, 32.0);
-        if widgets::glass_button(
-            &mut ui,
-            "pfm-refresh",
-            refresh_r,
-            "Refresh",
-            None,
-            BtnVariant::Ghost,
-            8.0,
-            true,
-        )
-        .clicked()
-        {
-            app.refresh_accounts(&mut ui.ctx);
-        }
-        let has_active = app.active_steamid.is_some();
-        if widgets::glass_button(
-            &mut ui,
-            "pfm-view",
-            profile_r,
-            "View Profile",
-            None,
-            BtnVariant::Ghost,
-            8.0,
-            has_active,
-        )
-        .clicked()
-        {
-            app.open_active_profile(&mut ui.ctx);
-            close = true;
+        if is_discord_mode {
+            if discord_prof.is_some() {
+                if widgets::glass_button(
+                    &mut ui,
+                    "pfm-dc-relink",
+                    refresh_r,
+                    if app.discord_linking { "Linking…" } else { "Relink" },
+                    None,
+                    BtnVariant::Ghost,
+                    8.0,
+                    !app.discord_linking,
+                )
+                .clicked()
+                {
+                    app.link_discord(ui.ctx);
+                    close = true;
+                }
+                if widgets::glass_button(
+                    &mut ui,
+                    "pfm-dc-unlink",
+                    profile_r,
+                    "Unlink",
+                    None,
+                    BtnVariant::DangerGhost,
+                    8.0,
+                    true,
+                )
+                .clicked()
+                {
+                    app.unlink_discord(ui.ctx);
+                }
+            } else {
+                let full_r = rect(panel_r.min.x + 12.0, foot_y + 4.0, panel_r.width() - 24.0, 32.0);
+                if widgets::glass_button(
+                    &mut ui,
+                    "pfm-dc-link",
+                    full_r,
+                    if app.discord_linking { "Linking…" } else { "Link Discord" },
+                    Some(Icon::Link),
+                    BtnVariant::Primary,
+                    8.0,
+                    !app.discord_linking,
+                )
+                .clicked()
+                {
+                    app.link_discord(ui.ctx);
+                    close = true;
+                }
+            }
+        } else {
+            if widgets::glass_button(
+                &mut ui,
+                "pfm-refresh",
+                refresh_r,
+                "Refresh",
+                None,
+                BtnVariant::Ghost,
+                8.0,
+                true,
+            )
+            .clicked()
+            {
+                app.refresh_accounts(&mut ui.ctx);
+            }
+            let has_active = app.active_steamid.is_some();
+            if widgets::glass_button(
+                &mut ui,
+                "pfm-view",
+                profile_r,
+                "View Profile",
+                None,
+                BtnVariant::Ghost,
+                8.0,
+                has_active,
+            )
+            .clicked()
+            {
+                app.open_active_profile(&mut ui.ctx);
+                close = true;
+            }
         }
     }
 

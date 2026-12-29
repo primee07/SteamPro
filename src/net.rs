@@ -93,8 +93,17 @@ pub enum Event {
     ContentEncryptedFixed {
         result: Result<usize, String>,
     },
+    Error54Finished {
+        result: Option<Result<String, String>>,
+    },
     DonateKeysFinished {
         result: Result<String, String>,
+    },
+    DiscordLinkFinished {
+        result: Result<crate::store::DiscordProfile, String>,
+    },
+    DiscordPresenceFetched {
+        result: Result<Option<crate::discord::DiscordPresence>, String>,
     },
     UpdateChecked {
         result: Result<Option<crate::selfupdate::AvailableUpdate>, String>,
@@ -439,6 +448,20 @@ pub fn spawn_fix_content_encrypted(net: &Net, steam_root: std::path::PathBuf) {
     });
 }
 
+pub fn spawn_fix_error54(net: &Net) {
+    net.api(move |em| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Err(e) = crate::error54::ensure_dotnet8_desktop() {
+                return Some(Err(e));
+            }
+            let path = crate::error54::pick_exe_dialog()?;
+            Some(crate::error54::run_on_exe(&path))
+        }))
+        .unwrap_or_else(|_| Some(Err("internal error while running Steamless".to_string())));
+        em.emit(Event::Error54Finished { result });
+    });
+}
+
 pub fn spawn_donate_keys(net: &Net, endpoint: String, steam_root: std::path::PathBuf) {
     net.api(move |em| {
         let result = (|| -> Result<String, String> {
@@ -478,6 +501,20 @@ pub fn spawn_update_check(net: &Net, manual: bool) {
     net.api(move |em| {
         let result = crate::selfupdate::check_for_update();
         em.emit(Event::UpdateChecked { result, manual });
+    });
+}
+
+pub fn spawn_discord_link(net: &Net) {
+    net.api(move |em| {
+        let result = crate::discord::link_account();
+        em.emit(Event::DiscordLinkFinished { result });
+    });
+}
+
+pub fn spawn_discord_presence(net: &Net, user_id: String) {
+    net.api(move |em| {
+        let result = crate::discord::fetch_presence(&user_id);
+        em.emit(Event::DiscordPresenceFetched { result });
     });
 }
 

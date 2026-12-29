@@ -358,6 +358,26 @@ fn render_general_tab(app: &mut SteamBro, ui: &mut Ui, w: f32, opacity: f32, int
     }
     ui.space(10.0);
 
+    if action_card(
+        ui,
+        "set-card-err54",
+        w,
+        Icon::Flash,
+        "Error Code 54",
+        "Auto-checks/installs .NET 8, picks a game .exe, and runs Steamless.",
+        None,
+        if app.fixing_error54 { "Running…" } else { "Select EXE" },
+        Icon::Flash,
+        BtnVariant::Ghost,
+        GENERAL_BTN_W,
+        !app.fixing_error54,
+        opacity,
+        interactive,
+    ) {
+        app.fix_error54(ui.ctx);
+    }
+    ui.space(10.0);
+
     let installed = app.cracksteam_installed;
     let cs_sub = if app.cracksteam_uninstalling {
         "Uninstalling Crack Steam and restoring stock Steam…"
@@ -457,6 +477,91 @@ fn render_unlock_tab(app: &mut SteamBro, ui: &mut Ui, w: f32, opacity: f32, inte
 }
 
 fn render_identity_tab(app: &mut SteamBro, ui: &mut Ui, w: f32, opacity: f32, interactive: bool) {
+    if let Some(dc) = app.state.discord_profile.clone() {
+        let av_img = app.discord_avatar_img();
+        let card_r = ui.allocate(vec2(w, 86.0));
+        let name_txt = widgets::truncate(ui.ctx, dc.display_name(), 13.5, Weight::Bold, (w - 260.0).max(90.0));
+        let sub_txt = format!("@{}  ·  {}", dc.username, dc.id);
+        let sub_fit = widgets::truncate(ui.ctx, &sub_txt, 11.2, Weight::Regular, (w - 260.0).max(90.0));
+        let tl = ui.layout_text(&name_txt, &TextStyle::new(13.5).weight(Weight::Bold));
+        let sl = ui.layout_text(&sub_fit, &TextStyle::new(11.2));
+        let bl = ui.layout_text("LINKED", &TextStyle::new(9.0).weight(Weight::Bold));
+        {
+            let mut p = ui.painter();
+            p.opacity = opacity;
+            p.fill(card_r, Corner::Radius(12.0), Color::rgba(0.052, 0.052, 0.060, 0.88));
+            p.stroke(card_r.shrink(0.5), Corner::Radius(12.0), 1.0, Color::white(0.095));
+            let av_r = rect(card_r.min.x + 14.0, card_r.center().y - 22.0, 44.0, 44.0);
+            crate::ui::topbar::paint_avatar(&mut p, av_r, av_img);
+            let tx = av_r.max.x + 12.0;
+            p.text(vec2(tx, card_r.min.y + 20.0), &tl, theme::TEXT_WHITE);
+            let _ = widgets::paint_pill(
+                &mut p,
+                tx + tl.size.x + 10.0,
+                card_r.min.y + 19.0,
+                18.0,
+                &bl,
+                7.0,
+                Corner::Capsule,
+                theme::SALE.alpha(0.20),
+                theme::SALE_BRIGHT.alpha(0.28),
+                theme::SALE_BRIGHT,
+            );
+            p.text(vec2(tx, card_r.min.y + 46.0), &sl, theme::TEXT_DIM);
+        }
+        if interactive {
+            let unlink_r = rect(card_r.max.x - 14.0 - 86.0, card_r.center().y - 16.0, 86.0, 32.0);
+            let relink_r = rect(unlink_r.min.x - 8.0 - 86.0, card_r.center().y - 16.0, 86.0, 32.0);
+            if widgets::glass_button(
+                ui,
+                "set-dc-relink",
+                relink_r,
+                if app.discord_linking { "Linking…" } else { "Relink" },
+                None,
+                BtnVariant::Ghost,
+                8.0,
+                !app.discord_linking,
+            )
+            .clicked()
+            {
+                app.link_discord(ui.ctx);
+            }
+            if widgets::glass_button(
+                ui,
+                "set-dc-unlink",
+                unlink_r,
+                "Unlink",
+                None,
+                BtnVariant::DangerGhost,
+                8.0,
+                true,
+            )
+            .clicked()
+            {
+                app.unlink_discord(ui.ctx);
+            }
+        }
+    } else if action_card(
+        ui,
+        "set-card-discord",
+        w,
+        Icon::User,
+        "Discord Account",
+        "Link Discord to fetch your avatar, display name & username.",
+        None,
+        if app.discord_linking { "Linking…" } else { "Link Discord" },
+        Icon::Link,
+        BtnVariant::Primary,
+        138.0,
+        !app.discord_linking,
+        opacity,
+        interactive,
+    ) {
+        app.link_discord(ui.ctx);
+    }
+
+    ui.space(10.0);
+
     let items: &[(&'static str, &str, &str, &str, &str)] = &[
         ("FakeName", "Fake persona name", "Display name shown inside games", "", "Display name"),
         ("FakeEmail", "Fake email", "Local email address reported to Steam", "", "user@example.com"),

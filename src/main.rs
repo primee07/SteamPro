@@ -4,6 +4,8 @@
 mod app;
 mod applog;
 mod crackproxy;
+mod discord;
+mod error54;
 mod http;
 mod images;
 mod net;

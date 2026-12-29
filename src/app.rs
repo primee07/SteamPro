@@ -95,7 +95,11 @@ pub struct SteamBro {
     pub cracksteam_result: Option<Result<String, String>>,
     pub cracksteam_uninstalling: bool,
     pub fixing_content_encrypted: bool,
+    pub fixing_error54: bool,
     pub donating_keys: bool,
+    pub discord_linking: bool,
+    pub discord_presence: Option<crate::discord::DiscordPresence>,
+    pub discord_presence_last: f64,
     pub update_checking: bool,
     pub api_key_open: bool,
     pub api_key_input: String,
@@ -191,7 +195,11 @@ impl SteamBro {
             cracksteam_result: None,
             cracksteam_uninstalling: false,
             fixing_content_encrypted: false,
+            fixing_error54: false,
             donating_keys: false,
+            discord_linking: false,
+            discord_presence: None,
+            discord_presence_last: -100.0,
             update_checking: false,
             api_key_open: false,
             api_key_input: String::new(),
@@ -405,6 +413,67 @@ impl SteamBro {
 
     pub fn drag_window(&self) {
         steam_local::drag_hwnd(self.hwnd);
+    }
+
+    pub fn discord_avatar_img(&mut self) -> Option<Img> {
+        let url = self.state.discord_profile.as_ref()?.avatar_url.clone()?;
+        self.want_image(&url, None, 96)
+    }
+
+    pub fn discord_banner_img(&mut self) -> Option<Img> {
+        let url = self.state.discord_profile.as_ref()?.banner_url.clone()?;
+        self.want_image(&url, None, 320)
+    }
+
+    pub fn set_profile_mode(&mut self, mode: crate::store::ProfileMode) {
+        if self.state.profile_mode != mode {
+            self.state.profile_mode = mode;
+            self.state.save();
+        }
+        if mode == crate::store::ProfileMode::Discord {
+            self.refresh_discord_presence(0.0);
+        }
+    }
+
+    pub fn refresh_discord_presence(&mut self, now: f64) {
+        if now > 0.0 && now - self.discord_presence_last < 15.0 {
+            return;
+        }
+        let Some(dc) = &self.state.discord_profile else {
+            return;
+        };
+        if let Some(net) = &self.net {
+            self.discord_presence_last = now;
+            net::spawn_discord_presence(net, dc.id.clone());
+        }
+    }
+
+    pub fn link_discord(&mut self, ctx: &mut Context) {
+        if self.discord_linking {
+            ctx.toast(Some(Icon::Info), "Discord login already in progress…".to_string());
+            return;
+        }
+        if !crate::discord::is_configured() {
+            ctx.toast(
+                Some(Icon::Warning),
+                "Discord Client ID is not configured yet (set DISCORD_CLIENT_ID in src/discord.rs).".to_string(),
+            );
+            return;
+        }
+        self.discord_linking = true;
+        ctx.toast(Some(Icon::Link), "Opening Discord login in your browser…".to_string());
+        if let Some(net) = &self.net {
+            net::spawn_discord_link(net);
+        } else {
+            self.discord_linking = false;
+        }
+    }
+
+    pub fn unlink_discord(&mut self, ctx: &mut Context) {
+        self.state.discord_profile = None;
+        self.state.profile_mode = crate::store::ProfileMode::Steam;
+        self.state.save();
+        ctx.toast(Some(Icon::Check), "Discord account unlinked.".to_string());
     }
 
     fn reset_page_queue(&mut self) {
@@ -801,6 +870,17 @@ impl SteamBro {
             net::spawn_fix_content_encrypted(net, self.steam_path());
         }
         ctx.toast(Some(Icon::Download), "Checking every game for orphaned depot keys…".to_string());
+    }
+
+    pub fn fix_error54(&mut self, ctx: &mut Context) {
+        if self.fixing_error54 {
+            return;
+        }
+        self.fixing_error54 = true;
+        if let Some(net) = &self.net {
+            net::spawn_fix_error54(net);
+        }
+        ctx.toast(Some(Icon::Flash), "Checking .NET 8, then select an .exe for Steamless…".to_string());
     }
 
     pub fn check_for_updates(&mut self, ctx: &mut Context) {
@@ -1203,11 +1283,41 @@ impl SteamBro {
                     Err(e) => ctx.toast(Some(Icon::Warning), e),
                 }
             }
+            Event::Error54Finished { result } => {
+                self.fixing_error54 = false;
+                match result {
+                    None => {}
+                    Some(Ok(msg)) => ctx.toast(Some(Icon::Check), msg),
+                    Some(Err(e)) => ctx.toast(Some(Icon::Warning), e),
+                }
+            }
             Event::DonateKeysFinished { result } => {
                 self.donating_keys = false;
                 match result {
                     Ok(msg) => ctx.toast(Some(Icon::Check), msg),
                     Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
+            }
+            Event::DiscordLinkFinished { result } => {
+                self.discord_linking = false;
+                match result {
+                    Ok(profile) => {
+                        let name = profile.display_name().to_string();
+                        let id = profile.id.clone();
+                        self.state.discord_profile = Some(profile);
+                        self.state.profile_mode = crate::store::ProfileMode::Discord;
+                        self.state.save();
+                        if let Some(net) = &self.net {
+                            net::spawn_discord_presence(net, id);
+                        }
+                        ctx.toast(Some(Icon::Check), format!("Linked Discord as {name}."));
+                    }
+                    Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
+            }
+            Event::DiscordPresenceFetched { result } => {
+                if let Ok(Some(p)) = result {
+                    self.discord_presence = Some(p);
                 }
             }
             Event::UpdateChecked { result, manual } => {
