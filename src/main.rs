@@ -46,13 +46,16 @@ fn main() {
         return;
     }
 
+    let icon = ui::widgets::decode_taskbar_icon()
+        .map(|(width, height, rgba)| rust_glass::WindowIcon { width, height, rgba });
+
     let options = Options {
         title: "SteamBro".into(),
         size: (1360.0, 860.0),
         min_size: (980.0, 640.0),
         title_bar_follows_theme: false,
         title_bar_colors: None,
-        icon: None,
+        icon,
         ..Options::default()
     };
     if let Err(e) = rust_glass::run(options, SteamBro::new()) {

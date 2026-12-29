@@ -164,17 +164,54 @@ fn paint_placeholder(p: &mut Painter, r: Rect, seed: u64, shimmer: Option<f32>) 
     }
 }
 
-pub fn paint_logo(p: &mut Painter, r: Rect) {
-    let rad = r.width() * 0.28;
-    p.shadow(r, rad, r.width() * 0.36, Color::rgba(0.0, 0.0, 0.0, 0.65));
-    p.gradient(r, rad, Color::hex(0x27272E), Color::hex(0x111115), vec2(0.25, 1.0));
-    p.fill(
-        rect(r.min.x + rad * 0.7, r.min.y + 1.4, r.width() - rad * 1.4, 1.2),
-        Corner::Radius(0.6),
-        Color::white(0.32),
-    );
-    p.stroke(r.shrink(0.45), rad, 0.9, Color::white(0.26));
-    p.icon(r.center(), r.width() * 0.52, Icon::Flash, Color::WHITE);
+pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let buf_len = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_len];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(data.len() / 3 * 4);
+            for chunk in data.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+pub fn decode_taskbar_icon() -> Option<(u32, u32, Vec<u8>)> {
+    decode_png_rgba(include_bytes!("../../icon.png"))
+}
+
+pub fn brand_logo_id(ctx: &mut Context) -> Option<ImageId> {
+    let key = Id::new("steambro-brand-logo-img");
+    if let Some(cached) = ctx.try_get::<Option<ImageId>>(key) {
+        return cached;
+    }
+    let id = decode_png_rgba(include_bytes!("../icon.png"))
+        .map(|(w, h, rgba)| ctx.add_image(w, h, rgba));
+    ctx.set(key, id);
+    id
+}
+
+pub fn paint_logo(p: &mut Painter, r: Rect, logo_img: Option<ImageId>) {
+    if let Some(img) = logo_img {
+        let uv = rect(0.0, 0.0, 1.0, 1.0);
+        p.image(r, r.width() * 0.5, img, uv, Color::WHITE);
+    } else {
+        let rad = r.width() * 0.28;
+        p.shadow(r, rad, r.width() * 0.36, Color::rgba(0.0, 0.0, 0.0, 0.65));
+        p.gradient(r, rad, Color::hex(0x27272E), Color::hex(0x111115), vec2(0.25, 1.0));
+        p.stroke(r.shrink(0.45), rad, 0.9, Color::white(0.26));
+        p.icon(r.center(), r.width() * 0.52, Icon::Flash, Color::WHITE);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

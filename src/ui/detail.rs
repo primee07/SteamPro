@@ -42,6 +42,10 @@ pub fn detail(app: &mut SteamBro, ui: &mut Ui) {
                         ui.space(18.0);
                     }
                     about_card(ui, &d);
+                    if !d.pc_min.trim().is_empty() || !d.pc_rec.trim().is_empty() {
+                        ui.space(18.0);
+                        requirements_card(ui, &d);
+                    }
                 }
             }
         });
@@ -789,5 +793,224 @@ fn about_card(ui: &mut Ui, d: &GameDetail) {
         ui.space(12.0);
         let style = TextStyle::new(12.5).wrap(w);
         widgets::paragraphs(ui, body, &style, theme::TEXT_SOFT.alpha(about_in), 8.0);
+    });
+}
+
+enum ReqLine {
+    Spec { label: String, value: String, is_storage: bool },
+    Note(String),
+}
+
+fn parse_req_lines(raw: &str) -> Vec<ReqLine> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches('•')
+            .trim_start_matches('-')
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "minimum:" || lower == "recommended:" || lower == "minimum" || lower == "recommended" {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let label = k.trim();
+            let value = v.trim();
+            if !label.is_empty() && label.len() <= 24 {
+                if value.is_empty() {
+                    continue;
+                }
+                let kl = label.to_ascii_lowercase();
+                let is_storage = kl == "storage" || kl == "hard drive" || kl == "disk space";
+                out.push(ReqLine::Spec {
+                    label: label.to_string(),
+                    value: value.to_string(),
+                    is_storage,
+                });
+                continue;
+            }
+        }
+        out.push(ReqLine::Note(trimmed.to_string()));
+    }
+    out
+}
+
+fn extract_storage_badge(min_lines: &[ReqLine], rec_lines: &[ReqLine]) -> Option<String> {
+    rec_lines
+        .iter()
+        .chain(min_lines.iter())
+        .find_map(|item| match item {
+            ReqLine::Spec { value, is_storage: true, .. } if !value.trim().is_empty() => {
+                let compact = value
+                    .replace("available space", "")
+                    .replace("Available Space", "")
+                    .replace("available disk space", "")
+                    .replace("free disk space", "")
+                    .replace("free space", "")
+                    .trim()
+                    .trim_end_matches('.')
+                    .trim()
+                    .to_string();
+                if compact.is_empty() { None } else { Some(compact) }
+            }
+            _ => None,
+        })
+}
+
+fn paint_req_column(ui: &mut Ui, heading: &str, lines: &[ReqLine], col_w: f32, alpha: f32) {
+    let hl = ui.layout_text(heading, &TextStyle::new(11.0).weight(Weight::Bold));
+    let hr = ui.allocate(vec2(col_w, hl.size.y));
+    {
+        let mut p = ui.painter();
+        p.opacity = alpha;
+        p.text(hr.min, &hl, theme::TEXT_SOFT);
+    }
+    ui.space(10.0);
+
+    if lines.is_empty() {
+        let el = ui.layout_text("Not specified.", &TextStyle::new(12.0));
+        let er = ui.allocate(vec2(col_w, el.size.y));
+        let mut p = ui.painter();
+        p.opacity = alpha;
+        p.text(er.min, &el, theme::TEXT_FAINT);
+        return;
+    }
+
+    let label_w = 88.0_f32.min(col_w * 0.28);
+    let val_w = (col_w - label_w - 12.0).max(80.0);
+    let label_style = TextStyle::new(11.8).weight(Weight::Semibold);
+    let val_style = TextStyle::new(12.0).wrap(val_w);
+    let storage_val_style = TextStyle::new(12.0).weight(Weight::Semibold).wrap(val_w);
+    let note_style = TextStyle::new(11.5).wrap(col_w);
+
+    for (i, item) in lines.iter().enumerate() {
+        if i > 0 {
+            ui.space(7.0);
+        }
+        match item {
+            ReqLine::Spec { label, value, is_storage } => {
+                let ll = ui.layout_text(label, &label_style);
+                let vl = ui.layout_text(
+                    value,
+                    if *is_storage { &storage_val_style } else { &val_style },
+                );
+                let row_h = ll.size.y.max(vl.size.y);
+                let rr = ui.allocate(vec2(col_w, row_h));
+                let mut p = ui.painter();
+                p.opacity = alpha;
+                p.text(rr.min, &ll, theme::TEXT_DIM);
+                p.text(
+                    vec2(rr.min.x + label_w + 12.0, rr.min.y),
+                    &vl,
+                    if *is_storage { theme::TEXT_WHITE } else { theme::TEXT_SOFT },
+                );
+            }
+            ReqLine::Note(text) => {
+                let nl = ui.layout_text(text, &note_style);
+                let nr = ui.allocate(vec2(col_w, nl.size.y));
+                let mut p = ui.painter();
+                p.opacity = alpha;
+                p.text(nr.min, &nl, theme::TEXT_FAINT);
+            }
+        }
+    }
+}
+
+fn requirements_card(ui: &mut Ui, d: &GameDetail) {
+    let req_in = widgets::stagger_appear(ui, Id::new("det-req-in").with(d.appid), 5);
+    let min_lines = parse_req_lines(&d.pc_min);
+    let rec_lines = parse_req_lines(&d.pc_rec);
+    let storage = extract_storage_badge(&min_lines, &rec_lines);
+
+    widgets::glass_box(ui, 22.0, 13.0, |ui| {
+        let w = ui.available_width();
+        let tl = ui.layout_text("System Requirements", &TextStyle::new(15.0).weight(Weight::Bold));
+        let badge_text = storage.as_deref().map(|s| format!("Storage: {s}"));
+        let badge_l = badge_text
+            .as_deref()
+            .map(|t| ui.layout_text(t, &TextStyle::new(11.0).weight(Weight::Semibold)));
+        let head_h = badge_l
+            .as_ref()
+            .map_or(tl.size.y, |b| tl.size.y.max(b.size.y + 8.0));
+        let head_r = ui.allocate(vec2(w, head_h));
+        {
+            let mut p = ui.painter();
+            p.opacity = req_in;
+            p.text(
+                vec2(head_r.min.x, head_r.center().y - tl.size.y * 0.5),
+                &tl,
+                theme::TEXT_WHITE,
+            );
+            if let Some(bl) = &badge_l {
+                let bw = bl.size.x + 18.0;
+                let bh = 22.0;
+                let bx = head_r.max.x - bw;
+                let by = head_r.center().y - bh * 0.5;
+                widgets::paint_pill(
+                    &mut p,
+                    bx,
+                    by,
+                    bh,
+                    bl,
+                    9.0,
+                    Corner::Capsule,
+                    Color::white(0.06),
+                    Color::white(0.14),
+                    theme::TEXT_WHITE,
+                );
+            }
+        }
+        ui.space(10.0);
+        widgets::hairline(ui, w, 0.085 * req_in);
+        ui.space(14.0);
+
+        let two_col = !min_lines.is_empty() && !rec_lines.is_empty() && w >= 580.0;
+        if two_col {
+            let gutter = 28.0;
+            let col_w = (w - gutter) * 0.5;
+            let start = ui.next_pos();
+            let mut left_h = 0.0_f32;
+            let mut right_h = 0.0_f32;
+            ui.in_rect("det-req-min", rect(start.x, start.y, col_w, 600.0), |ui| {
+                ui.spacing = 0.0;
+                paint_req_column(ui, "MINIMUM", &min_lines, col_w, req_in);
+                left_h = (ui.next_pos().y - start.y).max(0.0);
+            });
+            ui.in_rect(
+                "det-req-rec",
+                rect(start.x + col_w + gutter, start.y, col_w, 600.0),
+                |ui| {
+                    ui.spacing = 0.0;
+                    paint_req_column(ui, "RECOMMENDED", &rec_lines, col_w, req_in);
+                    right_h = (ui.next_pos().y - start.y).max(0.0);
+                },
+            );
+            let total_h = left_h.max(right_h);
+            {
+                let mut p = ui.painter();
+                p.opacity = req_in;
+                p.fill(
+                    rect(start.x + col_w + gutter * 0.5, start.y, 1.0, total_h),
+                    0.0,
+                    Color::white(0.075),
+                );
+            }
+            ui.allocate(vec2(w, total_h));
+        } else {
+            if !min_lines.is_empty() {
+                paint_req_column(ui, "MINIMUM", &min_lines, w, req_in);
+            }
+            if !min_lines.is_empty() && !rec_lines.is_empty() {
+                ui.space(14.0);
+                widgets::hairline(ui, w, 0.065 * req_in);
+                ui.space(14.0);
+            }
+            if !rec_lines.is_empty() {
+                paint_req_column(ui, "RECOMMENDED", &rec_lines, w, req_in);
+            }
+        }
     });
 }

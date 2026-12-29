@@ -244,15 +244,16 @@ pub fn topbar(app: &mut SteamBro, ctx: &mut Context, bar: Rect) {
         );
         {
             let label = ui.layout_text("SteamBro", &TextStyle::new(13.5).weight(Weight::Bold));
+            let logo_img = widgets::brand_logo_id(ui.ctx);
             let mut p = ui.painter();
             if bhov > 0.01 {
                 p.fill(brand_draw, Corner::Radius(9.0), Color::white(0.08 * bhov));
                 p.stroke(brand_draw.shrink(0.5), Corner::Radius(9.0), 1.0, Color::white(0.20 * bhov));
             }
-            let icon_r = rect(brand_draw.min.x + 9.0, cy - 11.0, 22.0, 22.0);
-            widgets::paint_logo(&mut p, icon_r);
+            let icon_r = rect(brand_draw.min.x + 8.0, cy - 12.0, 24.0, 24.0);
+            widgets::paint_logo(&mut p, icon_r, logo_img);
             p.text(
-                vec2(icon_r.max.x + 8.0, cy - label.size.y * 0.5),
+                vec2(icon_r.max.x + 7.0, cy - label.size.y * 0.5),
                 &label,
                 theme::TEXT_WHITE,
             );
@@ -1728,6 +1729,7 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     let anim_frac = ui.ctx.animate(Id::new("csm-prog"), target_frac, Tuning::SMOOTH);
 
     let badge_color = if failed { theme::DANGER_BRIGHT } else { Color::WHITE };
+    let logo_img = widgets::brand_logo_id(ui.ctx);
     {
         let mut p = ui.painter();
         p.opacity = pop;
@@ -1746,7 +1748,7 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
         p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::white(0.15));
 
         let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
-        widgets::paint_logo(&mut p, logo_r);
+        widgets::paint_logo(&mut p, logo_r, logo_img);
         p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT_WHITE);
         widgets::paint_pill(
             &mut p,
@@ -1859,6 +1861,7 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
         &msg_style,
     );
 
+    let logo_img = widgets::brand_logo_id(ui.ctx);
     {
         let mut p = ui.painter();
         p.opacity = pop;
@@ -1877,7 +1880,7 @@ pub fn api_key_modal(app: &mut SteamBro, ctx: &mut Context) {
         p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::white(0.15));
 
         let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
-        widgets::paint_logo(&mut p, logo_r);
+        widgets::paint_logo(&mut p, logo_r, logo_img);
         p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT_WHITE);
 
         p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_r.width() - 40.0, 1.0), 0.0, theme::HAIRLINE);
