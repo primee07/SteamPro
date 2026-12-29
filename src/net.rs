@@ -100,7 +100,7 @@ pub enum Event {
         result: Result<String, String>,
     },
     DiscordLinkFinished {
-        result: Result<crate::store::DiscordProfile, String>,
+        result: Result<(crate::store::DiscordProfile, String), String>,
     },
     DiscordPresenceFetched {
         result: Result<Option<crate::discord::DiscordPresence>, String>,
@@ -350,7 +350,7 @@ pub fn spawn_detail(net: &Net, seq: u64, appid: u64) {
     });
 }
 
-pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>, steam_path: std::path::PathBuf) {
+pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<String>, discord_token: Option<String>, steam_path: std::path::PathBuf) {
     net.api(move |em| {
         // catch_unwind here, not just in the pool's own wrapper: that one swallows a panic
         // silently with no event emitted at all, which left the UI stuck on "Adding..." forever
@@ -358,7 +358,7 @@ pub fn spawn_paws_add(net: &Net, appid: u64, name: String, api_key: Option<Strin
         // before the panic - observed directly, config.yaml end-to-end correct, no event ever
         // reached the app. Whatever happens after the write must still unstick the UI.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let outcome = crate::steam_local::add_game_via_paws(appid, &name, api_key.as_deref());
+            let outcome = crate::steam_local::add_game_via_paws(appid, &name, api_key.as_deref(), discord_token.as_deref());
             match outcome {
                 Ok(o) => {
                     let msg = match &api_key {

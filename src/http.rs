@@ -193,6 +193,7 @@ mod imp {
         // off entirely recovers that case without needing a real proxy to go unconfigured.
         match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers) {
             Ok(v) => Ok(v),
+            Err(e) if e.starts_with("HTTP ") => Err(e),
             Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers),
         }
     }

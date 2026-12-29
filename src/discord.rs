@@ -59,7 +59,7 @@ pub fn is_configured() -> bool {
     DISCORD_CLIENT_ID.is_some_and(|id| !id.trim().is_empty())
 }
 
-pub fn link_account() -> Result<DiscordProfile, String> {
+pub fn link_account() -> Result<(DiscordProfile, String), String> {
     let client_id = DISCORD_CLIENT_ID
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -80,7 +80,8 @@ pub fn link_account() -> Result<DiscordProfile, String> {
     crate::http::open_external(&auth_url)?;
 
     let token = wait_for_oauth_token(&listener, Duration::from_secs(120))?;
-    fetch_me(&token)
+    let profile = fetch_me(&token)?;
+    Ok((profile, token))
 }
 
 fn wait_for_oauth_token(listener: &TcpListener, timeout: Duration) -> Result<String, String> {

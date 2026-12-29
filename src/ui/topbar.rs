@@ -1323,9 +1323,10 @@ pub fn profile_menu(app: &mut SteamBro, ctx: &mut Context) {
                 ))
             });
 
+            let _ = ui.glass(Id::new("pfm-dc-card"), card_r, Corner::Radius(11.0), theme::CARD_GLASS, true);
+
             let mut p = ui.painter();
             p.opacity = pop;
-            p.fill(card_r, Corner::Radius(11.0), Color::rgba(0.042, 0.044, 0.052, 0.96));
 
             // Banner clipped to card's top rounded corners (dark theme fallback instead of blue)
             let card_mask = p.add_mask(card_r, Corner::Radius(11.0), false, Feather::default());

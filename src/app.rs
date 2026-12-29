@@ -471,6 +471,7 @@ impl SteamBro {
 
     pub fn unlink_discord(&mut self, ctx: &mut Context) {
         self.state.discord_profile = None;
+        self.state.discord_access_token = None;
         self.state.profile_mode = crate::store::ProfileMode::Steam;
         self.state.save();
         ctx.toast(Some(Icon::Check), "Discord account unlinked.".to_string());
@@ -606,8 +607,9 @@ impl SteamBro {
         self.paws_error = None;
         self.paws_error_appid = None;
         let api_key = self.state.api_key.clone().filter(|k| !k.trim().is_empty());
+        let discord_token = self.state.discord_access_token.clone().filter(|t| !t.trim().is_empty());
         if let Some(net) = &self.net {
-            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone(), self.steam_path());
+            net::spawn_paws_add(net, appid, name.to_string(), api_key.clone(), discord_token, self.steam_path());
         }
         let msg = if api_key.is_some() {
             format!("Fetching bundle & ticket, adding ({appid})…")
@@ -1301,10 +1303,11 @@ impl SteamBro {
             Event::DiscordLinkFinished { result } => {
                 self.discord_linking = false;
                 match result {
-                    Ok(profile) => {
+                    Ok((profile, token)) => {
                         let name = profile.display_name().to_string();
                         let id = profile.id.clone();
                         self.state.discord_profile = Some(profile);
+                        self.state.discord_access_token = Some(token);
                         self.state.profile_mode = crate::store::ProfileMode::Discord;
                         self.state.save();
                         if let Some(net) = &self.net {

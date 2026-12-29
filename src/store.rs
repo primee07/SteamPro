@@ -106,6 +106,8 @@ pub struct State {
     #[serde(default)]
     pub discord_profile: Option<DiscordProfile>,
     #[serde(default)]
+    pub discord_access_token: Option<String>,
+    #[serde(default)]
     pub profile_mode: ProfileMode,
 }
 

@@ -654,7 +654,7 @@ struct BundleFetch {
 /// depot key with no manifest to go with it, even for AAA releases). `api_key`, if given, raises
 /// the server's per-hwid monthly download limit from 20 to 100 - the key is only ever checked
 /// read-only here, never consumed, same as the separate ticket-budget check.
-fn fetch_game_bundle(appid: u64, api_key: Option<&str>) -> Result<BundleFetch, String> {
+fn fetch_game_bundle(appid: u64, api_key: Option<&str>, discord_token: Option<&str>) -> Result<BundleFetch, String> {
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let key_part = match trimmed_key {
         Some(k) => format!(",\"apiKey\":\"{}\"", k.replace('"', "")),
@@ -663,6 +663,10 @@ fn fetch_game_bundle(appid: u64, api_key: Option<&str>) -> Result<BundleFetch, S
     let mut headers_out: Vec<(&str, &str)> = Vec::new();
     if let Some(k) = trimmed_key {
         headers_out.push(("x-api-key", k));
+    }
+    let trimmed_token = discord_token.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = trimmed_token {
+        headers_out.push(("x-discord-token", t));
     }
     let body = format!("{{\"appid\":\"{appid}\",\"hwid\":\"{}\"{key_part}}}", machine_hwid());
     let (data, headers) = crate::http::post_capturing_headers(
@@ -729,17 +733,17 @@ pub struct AddOutcome {
 /// config.yaml natively (see `paws_config`) - no `paws` process spawn at all, for either a plain
 /// `.lua` or a `.zip` bundle (extracted with the vendored 7za, see `sevenzip`). Only falls back to
 /// the `paws` CLI if config.yaml can't be found at all, same as `has_game`/`remove_game`.
-pub fn add_game_via_paws(appid: u64, game_name: &str, api_key: Option<&str>) -> Result<AddOutcome, String> {
+pub fn add_game_via_paws(appid: u64, game_name: &str, api_key: Option<&str>, discord_token: Option<&str>) -> Result<AddOutcome, String> {
     let mut log = crate::applog::AddLog::new(appid);
-    let result = add_game_via_paws_logged(appid, game_name, api_key, &mut log);
+    let result = add_game_via_paws_logged(appid, game_name, api_key, discord_token, &mut log);
     log.flush();
     result
 }
 
-fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, log: &mut crate::applog::AddLog) -> Result<AddOutcome, String> {
+fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, discord_token: Option<&str>, log: &mut crate::applog::AddLog) -> Result<AddOutcome, String> {
     let has_key = api_key.is_some_and(|k| !k.trim().is_empty());
     log.step(format!("fetching bundle for {game_name} ({appid}) from mirrors (api_key={has_key})"));
-    let bundle = fetch_game_bundle(appid, api_key)?;
+    let bundle = fetch_game_bundle(appid, api_key, discord_token)?;
     let (data, ext) = (bundle.data, bundle.ext);
     log.step(format!("bundle fetched: {} byte(s), ext={ext}", data.len()));
     if let Some(remaining) = bundle.downloads_remaining {
