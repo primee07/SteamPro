@@ -258,6 +258,24 @@ pub fn find_config_path() -> Option<PathBuf> {
     find_all_config_paths().into_iter().next()
 }
 
+/// Returns existing SLSsteam `config.yaml` path(s), or creates the default
+/// `%AppData%\SLSsteam` (or `%USERPROFILE%\.config\SLSsteam`) directory and
+/// returns its `config.yaml` path so native add works even on a fresh install
+/// with no `paws` CLI present.
+pub fn ensure_config_paths() -> Result<Vec<PathBuf>, String> {
+    let existing = find_all_config_paths();
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    let dir = slssteam_dirs()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "could not determine APPDATA or USERPROFILE for SLSsteam config.yaml".to_string())?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("couldn't create SLSsteam directory {}: {e}", dir.display()))?;
+    Ok(vec![dir.join("config.yaml")])
+}
+
 fn read_lines(path: &PathBuf) -> std::io::Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -267,6 +285,9 @@ fn read_lines(path: &PathBuf) -> std::io::Result<Vec<String>> {
 }
 
 fn write_lines(path: &PathBuf, lines: &[String]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mut text = lines.join("\n");
     text.push('\n');
     fs::write(path, text)
@@ -782,12 +803,13 @@ pub fn add_bundle_native(
     steam_root: Option<&Path>,
     log: &mut crate::applog::AddLog,
 ) -> Result<String, String> {
-    let paths = find_all_config_paths();
-    if paths.is_empty() {
-        return Err("SLSsteam config.yaml not found".to_string());
-    }
+    let paths = ensure_config_paths()?;
     for p in &paths {
-        log.step(format!("config.yaml resolved at {}", p.display()));
+        log.step(format!(
+            "config.yaml resolved at {}{}",
+            p.display(),
+            if p.is_file() { "" } else { " (will create)" }
+        ));
     }
     let bundle = parse_lua(lua_text);
     log.step(format!(

@@ -722,17 +722,7 @@ fn parse_error_json(e: &str) -> (String, bool) {
 /// every row a library view asks about. Falls back to asking paws itself only when the config
 /// can't be located at all (a steam/SLSsteam layout paws itself might still resolve differently).
 pub fn has_game_via_paws(appid: u64) -> bool {
-    if let Some(answer) = crate::paws_config::has_game_native(appid) {
-        return answer;
-    }
-    let out = paws_command()
-        .args(["--no-update", "remove", &appid.to_string(), "--dry-run"])
-        .output();
-    let Ok(out) = out else {
-        return false;
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.contains("would remove:")
+    crate::paws_config::has_game_native(appid).unwrap_or(false)
 }
 
 /// Result of a successful add: the user-facing message, the remaining monthly download count the
@@ -779,129 +769,43 @@ fn add_game_via_paws_logged(appid: u64, game_name: &str, api_key: Option<&str>, 
     let key_invalid = bundle.key_invalid;
     let wrap = move |message: String| AddOutcome { message, downloads_remaining, key_invalid };
 
-    if crate::paws_config::find_config_path().is_some() {
-        if ext == "lua" {
-            let text = String::from_utf8(data).map_err(|_| "bundle isn't valid utf-8 lua text".to_string())?;
-            return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root, log).map(wrap);
-        }
-        let work = std::env::temp_dir().join(format!("steambro_bundle_{appid}"));
+    if ext == "lua" {
+        let text = String::from_utf8(data).map_err(|_| "bundle isn't valid utf-8 lua text".to_string())?;
+        return crate::paws_config::add_bundle_native(appid, game_name, &text, &[], steam_root, log).map(wrap);
+    }
+    let work = std::env::temp_dir().join(format!("steambro_bundle_{appid}"));
+    let _ = fs::remove_dir_all(&work);
+    let zip_path = work.join("bundle.zip");
+    fs::create_dir_all(&work).map_err(|e| format!("couldn't stage bundle: {e}"))?;
+    fs::write(&zip_path, &data).map_err(|e| format!("couldn't write zip: {e}"))?;
+    crate::sevenzip::extract_zip(&zip_path, &work)?;
+
+    let lua_files = crate::sevenzip::find_files_by_ext(&work, "lua");
+    let manifest_files = crate::sevenzip::find_files_by_ext(&work, "manifest");
+    log.step(format!("zip extracted: {} lua file(s), {} manifest file(s)", lua_files.len(), manifest_files.len()));
+    if lua_files.is_empty() && manifest_files.is_empty() {
         let _ = fs::remove_dir_all(&work);
-        let zip_path = work.join("bundle.zip");
-        fs::create_dir_all(&work).map_err(|e| format!("couldn't stage bundle: {e}"))?;
-        fs::write(&zip_path, &data).map_err(|e| format!("couldn't write zip: {e}"))?;
-        crate::sevenzip::extract_zip(&zip_path, &work)?;
-
-        let lua_files = crate::sevenzip::find_files_by_ext(&work, "lua");
-        let manifest_files = crate::sevenzip::find_files_by_ext(&work, "manifest");
-        log.step(format!("zip extracted: {} lua file(s), {} manifest file(s)", lua_files.len(), manifest_files.len()));
-        if lua_files.is_empty() && manifest_files.is_empty() {
-            let _ = fs::remove_dir_all(&work);
-            log.step("bundle had neither a .lua nor a .manifest file - aborting");
-            return Err("bundle didn't contain a .lua or .manifest file".into());
-        }
-        let mut lua_text = String::new();
-        for f in &lua_files {
-            if let Ok(text) = fs::read_to_string(f) {
-                lua_text.push('\n');
-                lua_text.push_str(&text);
-            }
-        }
-        let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root, log).map(wrap);
-        let _ = fs::remove_dir_all(&work);
-        return result;
+        log.step("bundle had neither a .lua nor a .manifest file - aborting");
+        return Err("bundle didn't contain a .lua or .manifest file".into());
     }
-    log.step("config.yaml not found anywhere - falling back to the paws CLI");
-
-    let tmp_path = std::env::temp_dir().join(format!("steambro_paws_{appid}.{ext}"));
-    fs::write(&tmp_path, &data).map_err(|e| format!("Failed to stage bundle: {e}"))?;
-
-    let mut cmd = paws_command();
-    cmd.args(["--no-update", "add", "--file"]);
-    cmd.arg(&tmp_path);
-    if !game_name.trim().is_empty() {
-        cmd.args(["--name", game_name.trim()]);
-    }
-    cmd.arg("--json");
-
-    let output = cmd.output();
-    let _ = fs::remove_file(&tmp_path);
-
-    let output = output.map_err(|e| format!("Failed to run paws CLI: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout)
-        && let Some(res) = json.get("result")
-    {
-        if res.get("free").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Err("Game is free on Steam — nothing to add.".into());
+    let mut lua_text = String::new();
+    for f in &lua_files {
+        if let Ok(text) = fs::read_to_string(f) {
+            lua_text.push('\n');
+            lua_text.push_str(&text);
         }
-        let errs = res
-            .get("errors")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if !errs.is_empty() {
-            let msg = errs
-                .iter()
-                .filter_map(|e| e.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(format!("paws error: {msg}"));
-        }
-        let added = res.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
-        let applied = res.get("applied").and_then(|v| v.as_u64()).unwrap_or(0);
-        return Ok(wrap(if added > 0 {
-            format!("Added via paws ({added} entries).")
-        } else if applied > 0 {
-            format!("Updated via paws ({applied} changes).")
-        } else {
-            "Already added in paws.".to_string()
-        }));
     }
-
-    if !output.status.success() {
-        let msg = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(if msg.is_empty() {
-            "paws add failed.".into()
-        } else {
-            msg
-        });
-    }
-
-    Ok(wrap("Added via paws.".to_string()))
+    let result = crate::paws_config::add_bundle_native(appid, game_name, &lua_text, &manifest_files, steam_root, log).map(wrap);
+    let _ = fs::remove_dir_all(&work);
+    result
 }
 
-/// Removes a game straight from config.yaml when it's found there, falling back to the `paws`
-/// CLI (`paws --no-update remove <appid> --json`) when it isn't - same reasoning as the add path.
+/// Removes a game straight from config.yaml natively without requiring the `paws` CLI.
 pub fn remove_game_via_paws(appid: u64) -> Result<u64, String> {
-    if crate::paws_config::find_config_path().is_some() {
-        let steam_root = resolve_steam_path(None);
-        let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
-        return crate::paws_config::remove_game_native(appid, steam_root);
+    if crate::paws_config::find_config_path().is_none() {
+        return Ok(0);
     }
-    let output = paws_command()
-        .args(["--no-update", "remove", &appid.to_string(), "--json"])
-        .output()
-        .map_err(|e| format!("Failed to run paws CLI: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
-        let msg = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(if msg.is_empty() {
-            "paws remove failed.".into()
-        } else {
-            msg
-        });
-    }
-
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout)
-        && let Some(removed) = json.get("removed").and_then(|v| v.as_u64())
-    {
-        return Ok(removed);
-    }
-
-    Ok(0)
+    let steam_root = resolve_steam_path(None);
+    let steam_root = steam_root.is_dir().then_some(steam_root.as_path());
+    crate::paws_config::remove_game_native(appid, steam_root)
 }
