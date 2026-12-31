@@ -1,4 +1,4 @@
-const REPO = "primee07/Keys-DB";
+const REPO = "";
 const FILE_PATH = "keys.json";
 const MAX_KEYS_PER_REQ = 500;
 const DEPOT_ID_RE = /^[1-9]\d{0,9}$/;
