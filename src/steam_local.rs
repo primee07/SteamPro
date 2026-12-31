@@ -583,27 +583,6 @@ pub fn toggle_maximize_hwnd(_hwnd: isize) {}
 #[cfg(not(windows))]
 pub fn drag_hwnd(_hwnd: isize) {}
 
-// ================================================================ paws CLI bridge
-
-fn paws_command() -> Command {
-    // Prefer `paws` on PATH, then fall back to the standard Windows venv path.
-    let mut exe = PathBuf::from("paws");
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local)
-            .join("paws")
-            .join("venv")
-            .join("Scripts")
-            .join("paws.exe");
-        if candidate.is_file() {
-            exe = candidate;
-        }
-    }
-    let mut cmd = Command::new(exe);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
 /// Vesper's own proxy in front of SteamDaddy - the client never talks to or even knows the real
 /// upstream URL/token scheme. No API key needed, just a per-machine hwid the server rate-limits
 /// on and forwards as SteamDaddy's own token, so every machine keeps its own independent quota

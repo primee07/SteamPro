@@ -289,6 +289,41 @@ pub fn remove_depot_keys(steam_root: &Path, depot_ids: &[String]) -> Result<Vec<
     Ok(removed)
 }
 
+fn is_valid_depot_key(hex: &str) -> bool {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut unique_bytes = 0usize;
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+        let idx = ((hi << 4) | lo) as usize;
+        if !seen[idx] {
+            seen[idx] = true;
+            unique_bytes += 1;
+        }
+    }
+    if unique_bytes < 20 {
+        return false;
+    }
+    for period in [2usize, 4, 8, 16] {
+        if bytes.chunks(period).all(|c| c == &bytes[..period]) {
+            return false;
+        }
+    }
+    let mut seq = 0usize;
+    for w in bytes.windows(2) {
+        let a = (w[0] as char).to_digit(16).unwrap_or(0);
+        let b = (w[1] as char).to_digit(16).unwrap_or(0);
+        if (a + 1) % 16 == b || (b + 1) % 16 == a {
+            seq += 1;
+        }
+    }
+    seq <= 24
+}
+
 /// Extracts `(depot_id, decryption_key)` pairs from `config.vdf`'s `"depots"` section.
 /// Only reads inside `"depots" { ... }` so account/cache sections are never touched.
 pub fn extract_depot_keys(steam_root: &Path) -> Result<Vec<(String, String)>, String> {
@@ -369,12 +404,15 @@ pub fn parse_depot_keys(content: &str) -> Vec<(String, String)> {
                 if j < depots_end && bytes[j] == b'{' {
                     let block_open = j + 1;
                     let block_end = block_end_after(content, block_open).unwrap_or(depots_end).min(depots_end);
-                    if !name.is_empty() && name.len() <= 12 && name.bytes().all(|b| b.is_ascii_digit()) {
+                    if !name.is_empty()
+                        && name.len() <= 10
+                        && !name.starts_with('0')
+                        && name.bytes().all(|b| b.is_ascii_digit())
+                    {
                         if let Some(dec_key) = extract_decryption_key_in_block(&content[block_open..block_end]) {
-                            let is_hex = (16..=128).contains(&dec_key.len())
-                                && dec_key.bytes().all(|b| b.is_ascii_hexdigit());
-                            if is_hex {
-                                out.push((name, dec_key.to_ascii_lowercase()));
+                            let lower = dec_key.trim().to_ascii_lowercase();
+                            if is_valid_depot_key(&lower) {
+                                out.push((name, lower));
                             }
                         }
                     }
@@ -448,24 +486,31 @@ mod tests {
 
     #[test]
     fn extracts_only_depots_decryption_keys() {
-        let vdf = concat!(
-            "\"InstallConfigStore\"\n{\n",
-            "\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n",
-            "\t\t\t\t\"ConnectCache\"\n\t\t\t\t{\n\t\t\t\t\t\"123\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"should_ignore\"\n\t\t\t\t\t}\n\t\t\t\t}\n",
-            "\t\t\t\t\"depots\"\n\t\t\t\t{\n",
-            "\t\t\t\t\t\"620\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"deadbeefdeadbeef\"\n\t\t\t\t\t}\n",
-            "\t\t\t\t\t\"400\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"CAFEBABECAFEBABE\"\n\t\t\t\t\t}\n",
-            "\t\t\t\t\t\"999\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"not_a_hex_key_value\"\n\t\t\t\t\t}\n",
-            "\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"no key here\"\n\t\t\t\t\t}\n",
-            "\t\t\t\t}\n",
-            "\t\t\t}\n\t\t}\n\t}\n}\n",
+        let key_400 = "4b7f92c1e805a3d46619f028cb73e51ad904287bc56f123e8a4d709b2c6ef315";
+        let key_620 = "91e4c07a2d58f3b6147e8920a5c3d6f8b20417e963a8d5f1c0472b8e59d3a60f";
+        let vdf = format!(
+            "\"InstallConfigStore\"\n{{\n\
+            \t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\
+            \t\t\t\t\"ConnectCache\"\n\t\t\t\t{{\n\t\t\t\t\t\"123\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"{key_620}\"\n\t\t\t\t\t}}\n\t\t\t\t}}\n\
+            \t\t\t\t\"depots\"\n\t\t\t\t{{\n\
+            \t\t\t\t\t\"620\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"{key_620}\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"400\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"{}\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"999\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"not_a_hex_key_value\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"888\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"deadbeefdeadbeef\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"777\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"{}\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"0123\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"DecryptionKey\"\t\t\"{key_400}\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t\t\"730\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"name\"\t\t\"no key here\"\n\t\t\t\t\t}}\n\
+            \t\t\t\t}}\n\
+            \t\t\t}}\n\t\t}}\n\t}}\n}}\n",
+            key_400.to_ascii_uppercase(),
+            "aa".repeat(32),
         );
-        let keys = parse_depot_keys(vdf);
+        let keys = parse_depot_keys(&vdf);
         assert_eq!(
             keys,
             vec![
-                ("400".to_string(), "cafebabecafebabe".to_string()),
-                ("620".to_string(), "deadbeefdeadbeef".to_string()),
+                ("400".to_string(), key_400.to_string()),
+                ("620".to_string(), key_620.to_string()),
             ]
         );
     }
