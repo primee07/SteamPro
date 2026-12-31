@@ -17,6 +17,13 @@ const DLL_NAME: &str = "dwmapi.dll";
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DLL_BYTES: usize = 128 * 1024 * 1024;
 
+// Legacy cleanup only (silent during uninstall, never shown in UI).
+#[cfg(windows)]
+const LEGACY_IFEO_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\steam.exe";
+#[cfg(windows)]
+const LEGACY_FILES: [&str; 3] = ["SLSLoader.exe", "SLSPayload.dll", "updates.yaml"];
+
 pub const INSTALL_TOTAL_STEPS: u8 = 2;
 
 struct ReleaseAsset {
@@ -26,9 +33,75 @@ struct ReleaseAsset {
     sha256: Option<String>,
 }
 
-/// Crack Steam is installed when `dwmapi.dll` is present in the Steam folder.
+#[cfg(windows)]
+fn legacy_debugger_dir() -> Option<std::path::PathBuf> {
+    let raw = crate::steam_local::reg_query_value(LEGACY_IFEO_KEY, "Debugger")?;
+    if !raw.to_ascii_lowercase().contains("slsloader.exe") {
+        return None;
+    }
+    let trimmed = raw.trim().trim_matches('"');
+    Path::new(trimmed).parent().map(|p| p.to_path_buf())
+}
+
+#[cfg(windows)]
+fn has_legacy_install() -> bool {
+    legacy_debugger_dir().is_some()
+}
+
+#[cfg(not(windows))]
+fn has_legacy_install() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn remove_legacy_install(steam_root: &Path, log: &mut crate::applog::AddLog) {
+    let loader_dir = legacy_debugger_dir();
+    if loader_dir.is_some() {
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args(["delete", LEGACY_IFEO_KEY, "/v", "Debugger", "/f"]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+        match cmd.output() {
+            Ok(out) if out.status.success() => log.step("removed legacy registry entry"),
+            Ok(out) => log.step(format!(
+                "legacy registry cleanup exit {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => log.step(format!("legacy registry cleanup error: {e}")),
+        }
+    }
+
+    let mut dirs = vec![steam_root.to_path_buf()];
+    if let Some(d) = loader_dir {
+        if !dirs.iter().any(|existing| existing == &d) {
+            dirs.push(d);
+        }
+    }
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for name in LEGACY_FILES {
+            let p = dir.join(name);
+            if p.exists() {
+                match remove_file_retry(&p) {
+                    Ok(true) => log.step(format!("deleted legacy file {}", p.display())),
+                    Ok(false) => {}
+                    Err(e) => log.step(format!("warning: {e}")),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_legacy_install(_steam_root: &Path, _log: &mut crate::applog::AddLog) {}
+
+/// Crack Steam is installed when `dwmapi.dll` is present in the Steam folder
+/// (or a legacy install still exists so the user can cleanly uninstall it).
 pub fn is_installed(steam_root: &Path) -> bool {
-    steam_root.is_dir() && steam_root.join(DLL_NAME).is_file()
+    (steam_root.is_dir() && steam_root.join(DLL_NAME).is_file()) || has_legacy_install()
 }
 
 fn fetch_json(url: &str, log: &mut crate::applog::AddLog) -> Result<Value, String> {
@@ -238,7 +311,9 @@ pub fn uninstall(steam_root: &Path) -> Result<String, String> {
     }
 
     let target = steam_root.join(DLL_NAME);
-    if !target.exists() {
+    let has_dll = target.exists();
+    let has_legacy = has_legacy_install();
+    if !has_dll && !has_legacy {
         log.step(format!("{DLL_NAME} not present - nothing to remove"));
         log.flush();
         return Ok("CrackSteam is not installed.".to_string());
@@ -246,20 +321,28 @@ pub fn uninstall(steam_root: &Path) -> Result<String, String> {
 
     let was_running = crate::steam_local::is_steam_running();
     if was_running {
-        log.step("closing Steam to unlock dwmapi.dll");
+        log.step("closing Steam to unlock files");
         let _ = crate::steam_local::close_steam_gracefully(steam_root);
     }
 
-    let removed = match remove_file_retry(&target) {
-        Ok(r) => r,
-        Err(e) => {
-            log.step(format!("FAILED: {e}"));
-            log.flush();
-            return Err(e);
+    if has_dll {
+        let removed = match remove_file_retry(&target) {
+            Ok(r) => r,
+            Err(e) => {
+                log.step(format!("FAILED: {e}"));
+                log.flush();
+                return Err(e);
+            }
+        };
+        if removed {
+            log.step(format!("deleted {}", target.display()));
         }
-    };
-    if removed {
-        log.step(format!("deleted {}", target.display()));
+        // Silently clean up any leftover legacy install as well.
+        if has_legacy {
+            remove_legacy_install(steam_root, &mut log);
+        }
+    } else {
+        remove_legacy_install(steam_root, &mut log);
     }
 
     if was_running {

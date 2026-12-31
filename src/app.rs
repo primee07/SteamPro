@@ -14,7 +14,7 @@ use crate::store;
 use crate::theme;
 use crate::ui;
 
-pub const APP_VERSION: &str = "1.1.6";
+pub const APP_VERSION: &str = "1.1.7";
 pub const HERO_W: u32 = 1280;
 pub const CAPSULE_W: u32 = 520;
 pub const THUMB_W: u32 = 640;
