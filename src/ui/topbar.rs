@@ -1673,14 +1673,14 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     let body_text = if show_bar {
         app.cracksteam_label.clone()
     } else {
-        "Downloads and SHA256-verifies the Crack Steam installer, then runs it: closes Steam, installs the loader, and starts Steam back up.".to_string()
+        "Downloads the latest dwmapi.dll release from CrackSteam-Fallback and drops it directly into your Steam folder (closes and restarts Steam if it's running).".to_string()
     };
     let head_text = if failed {
         "Something went wrong"
     } else if done {
-        "CrackSteam is now finally added"
+        "CrackSteam is now installed"
     } else {
-        "Replace the Steam loader"
+        "Install CrackSteam (dwmapi.dll)"
     };
     let title_l = ui.layout_text("Apply CrackSteam", &TextStyle::new(14.0).weight(Weight::Bold));
     let badge_text = if failed {

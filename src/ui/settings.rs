@@ -380,11 +380,11 @@ fn render_general_tab(app: &mut SteamBro, ui: &mut Ui, w: f32, opacity: f32, int
 
     let installed = app.cracksteam_installed;
     let cs_sub = if app.cracksteam_uninstalling {
-        "Uninstalling Crack Steam and restoring stock Steam…"
+        "Removing dwmapi.dll from your Steam folder…"
     } else if installed {
-        "Active — uninstalling restores the original Steam client."
+        "Active — dwmapi.dll is present in your Steam folder."
     } else {
-        "Not installed — install to unlock added Steam titles."
+        "Not installed — downloads the latest dwmapi.dll into your Steam folder."
     };
     let cs_badge = if installed {
         Some(("INSTALLED", theme::SALE.alpha(0.20), theme::SALE_BRIGHT))

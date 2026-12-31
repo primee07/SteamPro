@@ -1,239 +1,274 @@
-//! Downloads, SHA256-verifies and runs the Crack Steam IFEO loader (SLSLoader.exe
-//! + SLSPayload.dll + updates.yaml) from the AroseEditor/hammer v1.0.7 release.
+//! Downloads the latest `dwmapi.dll` release from `primee07/CrackSteam-Fallback`
+//! and drops it straight into the Steam installation folder.
 //!
-//! SLSLoader.exe registers itself as the IFEO debugger for steam.exe (no exe
-//! rename, no PowerShell middleman) - every normal steam.exe launch is
-//! transparently redirected through it, which creates the real client under
-//! DEBUG_ONLY_THIS_PROCESS (so the IFEO entry never recurses into itself),
-//! injects SLSPayload.dll once the client's modules are guaranteed mapped (the
-//! Windows debug-event API, not a suspended-process poll loop), then resumes it.
+//! No IFEO registry entries, no external loader executable, no hardcoded
+//! release version: every install queries GitHub's `/releases/latest` endpoint
+//! so new releases (e.g. `v1.0.1`, `v1.1.0`) are picked up automatically.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
+use std::time::Duration;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use serde_json::Value;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/primee07/CrackSteam-Fallback/releases/latest";
+const DLL_NAME: &str = "dwmapi.dll";
+const MAX_API_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DLL_BYTES: usize = 128 * 1024 * 1024;
 
-const RELEASE_BASE: &str = "https://github.com/AroseEditor/hammer/releases/download/v1.0.7/";
+pub const INSTALL_TOTAL_STEPS: u8 = 2;
 
-const IFEO_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\steam.exe";
-
-struct FileSpec {
-    name: &'static str,
-    sha256: &'static str,
+struct ReleaseAsset {
+    tag: String,
+    name: String,
+    url: String,
+    sha256: Option<String>,
 }
 
-// sha256 computed directly off the actual release assets - update both the hash
-// and whatever changed on the release together, they're a pair.
-const FILES: [FileSpec; 3] = [
-    FileSpec { name: "SLSLoader.exe", sha256: "414277006b4b2ddd4d356b4b5342dd5f20f349988ac302319b4a3441b519a661" },
-    FileSpec { name: "SLSPayload.dll", sha256: "d4e540269f20a203142363377d5c8faee9f84d748e9c3a98e8b3f5f491b2fb1f" },
-    FileSpec { name: "updates.yaml", sha256: "2edf5439298d785f85ed785893fa8d7a2a099476ba64fbd2a895882311c43a2a" },
-];
-
-/// Whether Crack Steam is already installed: the IFEO Debugger entry for
-/// steam.exe points at an SLSLoader.exe - the one state SLSLoader.exe itself
-/// writes on `--install` and clears on `--uninstall`.
-pub fn is_installed(_steam_root: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        crate::steam_local::reg_query_value(IFEO_KEY, "Debugger")
-            .map(|v| v.to_ascii_lowercase().contains("slsloader.exe"))
-            .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+/// Crack Steam is installed when `dwmapi.dll` is present in the Steam folder.
+pub fn is_installed(steam_root: &Path) -> bool {
+    steam_root.is_dir() && steam_root.join(DLL_NAME).is_file()
 }
 
-fn stage_dir() -> PathBuf {
-    std::env::temp_dir().join("steambro_crackproxy")
+fn fetch_json(url: &str, log: &mut crate::applog::AddLog) -> Result<Value, String> {
+    let headers = [("Accept", "application/vnd.github+json")];
+    let bytes = match crate::http::get_with_headers(url, "SteamBro", &headers, 30, MAX_API_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            log.step(format!(
+                "WinHTTP couldn't query GitHub releases API ({e}) - retrying via curl.exe"
+            ));
+            crate::http::get_via_curl(url, 30, MAX_API_BYTES).map_err(|c| {
+                format!("couldn't check latest CrackSteam release: WinHTTP: {e}; curl.exe: {c}")
+            })?
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid GitHub releases JSON response: {e}"))
 }
 
-fn fetch_with_fallback(url: &str, name: &str, log: &mut crate::applog::AddLog) -> Result<Vec<u8>, String> {
-    const MAX: usize = 64 * 1024 * 1024;
-    match crate::http::get(url, 120, MAX) {
+fn fetch_bytes(url: &str, name: &str, log: &mut crate::applog::AddLog) -> Result<Vec<u8>, String> {
+    match crate::http::get_with_headers(url, "SteamBro", &[], 120, MAX_DLL_BYTES) {
         Ok(b) => Ok(b),
         Err(e) => {
             log.step(format!("WinHTTP couldn't fetch {name} ({e}) - retrying via curl.exe"));
-            crate::http::get_via_curl(url, 120, MAX)
+            crate::http::get_via_curl(url, 120, MAX_DLL_BYTES)
                 .map_err(|c| format!("couldn't download {name}: WinHTTP: {e}; curl.exe: {c}"))
         }
     }
 }
 
-fn download_and_verify(spec: &FileSpec, dest_dir: &Path, log: &mut crate::applog::AddLog) -> Result<(), String> {
-    let url = format!("{RELEASE_BASE}{}", spec.name);
-    log.step(format!("downloading {}", spec.name));
-    let bytes = fetch_with_fallback(&url, spec.name, log)?;
-    let got = crate::sha256::hex_digest(&bytes);
-    if !got.eq_ignore_ascii_case(spec.sha256) {
-        return Err(format!(
-            "{} failed its integrity check (expected {}, got {got}) - the download was corrupted or the release changed without updating this build",
-            spec.name, spec.sha256
-        ));
-    }
-    fs::write(dest_dir.join(spec.name), &bytes).map_err(|e| format!("couldn't write {}: {e}", spec.name))?;
-    log.step(format!("{} downloaded and verified ok ({} bytes)", spec.name, bytes.len()));
-    Ok(())
+fn resolve_latest_asset(log: &mut crate::applog::AddLog) -> Result<ReleaseAsset, String> {
+    log.step(format!("checking latest release at {LATEST_RELEASE_API}"));
+    let json = fetch_json(LATEST_RELEASE_API, log)?;
+    let tag = json
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .trim()
+        .to_string();
+    let assets = json
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("release {tag} has no assets list"))?;
+
+    let asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(DLL_NAME))
+        })
+        .ok_or_else(|| format!("release {tag} does not contain {DLL_NAME}"))?;
+
+    let name = asset
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(DLL_NAME)
+        .to_string();
+    let url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| format!("asset {name} in release {tag} has no download URL"))?
+        .to_string();
+
+    // Verify against GitHub's auto-computed digest when present (no hardcoded hash needed).
+    let sha256 = asset
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    log.step(format!("resolved latest release {tag} -> {name}"));
+    Ok(ReleaseAsset {
+        tag,
+        name,
+        url,
+        sha256,
+    })
 }
 
-fn run_loader(dir: &Path, verb: &str, log: &mut crate::applog::AddLog) -> Result<String, String> {
-    let loader = dir.join("SLSLoader.exe");
-    log.step(format!("running {verb} via {}", loader.display()));
-
-    let mut cmd = Command::new(&loader);
-    cmd.arg(verb);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = cmd.output().map_err(|e| format!("couldn't run SLSLoader.exe: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    log.step(format!("loader exit: {}", output.status));
-    if !stdout.is_empty() {
-        log.step(format!("loader stdout:\n{stdout}"));
+fn write_file_retry(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut last_err = None;
+    for _ in 0..10 {
+        match fs::write(dest, bytes) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
     }
-    if !stderr.is_empty() {
-        log.step(format!("loader stderr:\n{stderr}"));
-    }
-
-    if !output.status.success() {
-        return Err(if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("SLSLoader.exe {verb} failed with no output")
-        });
-    }
-    Ok(stdout)
+    Err(format!(
+        "couldn't write {}: {}",
+        dest.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
-pub const INSTALL_TOTAL_STEPS: u8 = 2;
+fn remove_file_retry(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut last_err = None;
+    for _ in 0..10 {
+        if !path.exists() {
+            return Ok(true);
+        }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(format!(
+        "couldn't delete {}: {}",
+        path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "file is still locked".to_string())
+    ))
+}
 
 pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<String, String> {
-    let mut log = crate::applog::AddLog::for_task("crackproxy install");
+    let mut log = crate::applog::AddLog::for_task("cracksteam dwmapi install");
     log.step(format!("steam root: {}", steam_root.display()));
-    let dir = stage_dir();
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create staging dir: {e}"))?;
+    if !steam_root.is_dir() {
+        let msg = format!("Steam folder not found: {}", steam_root.display());
+        log.step(format!("FAILED: {msg}"));
+        log.flush();
+        return Err(msg);
+    }
 
-    progress(1, "Downloading and verifying the loader…");
-    for f in &FILES {
-        if let Err(e) = download_and_verify(f, &dir, &mut log) {
+    progress(1, "Checking & downloading latest dwmapi.dll…");
+    let asset = match resolve_latest_asset(&mut log) {
+        Ok(a) => a,
+        Err(e) => {
             log.step(format!("FAILED: {e}"));
             log.flush();
             return Err(e);
         }
-    }
+    };
 
-    progress(2, "Installing (this will briefly close and restart Steam)…");
-    let result = run_loader(&dir, "--install", &mut log);
-    log.flush();
-    let output = result?;
-
-    Ok(if output.is_empty() { "Crack Steam installed.".to_string() } else { output })
-}
-
-fn installed_loader_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let raw = crate::steam_local::reg_query_value(IFEO_KEY, "Debugger")?;
-        let trimmed = raw.trim().trim_matches('"');
-        let exe_path = Path::new(trimmed);
-        exe_path.parent().map(|p| p.to_path_buf())
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-fn cleanup_loader_files(dirs: &[PathBuf], log: &mut crate::applog::AddLog) -> (usize, Vec<String>) {
-    let mut removed = 0usize;
-    let mut failed = Vec::new();
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
+    let bytes = match fetch_bytes(&asset.url, &asset.name, &mut log) {
+        Ok(b) => b,
+        Err(e) => {
+            log.step(format!("FAILED: {e}"));
+            log.flush();
+            return Err(e);
         }
-        for spec in &FILES {
-            let path = dir.join(spec.name);
-            if !path.exists() {
-                continue;
-            }
-            let mut ok = fs::remove_file(&path).is_ok();
-            if !ok {
-                // Process shutdown from --uninstall may release DLL/EXE locks shortly after exit.
-                for _ in 0..10 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    if !path.exists() || fs::remove_file(&path).is_ok() {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                removed += 1;
-                log.step(format!("deleted {}", path.display()));
-            } else {
-                log.step(format!("could not delete {} (still locked?)", path.display()));
-                failed.push(path.display().to_string());
-            }
+    };
+    if let Some(expected) = &asset.sha256 {
+        let got = crate::sha256::hex_digest(&bytes);
+        if !got.eq_ignore_ascii_case(expected) {
+            let msg = format!(
+                "{} failed its SHA-256 check (expected {}, got {got})",
+                asset.name, expected
+            );
+            log.step(format!("FAILED: {msg}"));
+            log.flush();
+            return Err(msg);
         }
+        log.step(format!("{} SHA-256 verified ok ({} bytes)", asset.name, bytes.len()));
+    } else {
+        log.step(format!("{} downloaded ({} bytes)", asset.name, bytes.len()));
     }
-    (removed, failed)
-}
 
-pub fn uninstall(steam_root: &Path) -> Result<String, String> {
-    let mut log = crate::applog::AddLog::for_task("crackproxy uninstall");
-    let loader_dir = installed_loader_dir();
-    if let Some(d) = &loader_dir {
-        log.step(format!("IFEO loader dir before uninstall: {}", d.display()));
+    progress(2, &format!("Installing {} into Steam folder…", asset.tag));
+    let was_running = crate::steam_local::is_steam_running();
+    if was_running {
+        log.step("closing Steam to unlock dwmapi.dll");
+        let _ = crate::steam_local::close_steam_gracefully(steam_root);
     }
-    let dir = stage_dir();
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create staging dir: {e}"))?;
 
-    if let Err(e) = download_and_verify(&FILES[0], &dir, &mut log) {
+    let dest = steam_root.join(DLL_NAME);
+    if let Err(e) = write_file_retry(&dest, &bytes) {
         log.step(format!("FAILED: {e}"));
         log.flush();
         return Err(e);
     }
+    log.step(format!("installed {}", dest.display()));
 
-    let result = run_loader(&dir, "--uninstall", &mut log);
-    let mut target_dirs = vec![steam_root.to_path_buf()];
-    if let Some(d) = loader_dir {
-        if !target_dirs.iter().any(|existing| existing == &d) {
-            target_dirs.push(d);
+    if was_running {
+        log.step("restarting Steam");
+        if let Err(e) = crate::steam_local::launch_steam(steam_root) {
+            log.step(format!("warning: couldn't restart Steam: {e}"));
         }
     }
-    let (removed, failed) = cleanup_loader_files(&target_dirs, &mut log);
-    let _ = fs::remove_dir_all(&dir);
+
     log.flush();
+    Ok(format!("CrackSteam {} installed ({DLL_NAME}).", asset.tag))
+}
 
-    let output = result?;
-    if !failed.is_empty() {
-        return Err(format!(
-            "IFEO unloaded, but couldn't delete {} file(s): {}",
-            failed.len(),
-            failed.join(", ")
-        ));
+pub fn uninstall(steam_root: &Path) -> Result<String, String> {
+    let mut log = crate::applog::AddLog::for_task("cracksteam dwmapi uninstall");
+    log.step(format!("steam root: {}", steam_root.display()));
+    if !steam_root.is_dir() {
+        let msg = format!("Steam folder not found: {}", steam_root.display());
+        log.step(format!("FAILED: {msg}"));
+        log.flush();
+        return Err(msg);
     }
-    Ok(if output.is_empty() {
-        if removed > 0 {
-            format!("Crack Steam uninstalled ({removed} file(s) removed).")
-        } else {
-            "Crack Steam uninstalled.".to_string()
+
+    let target = steam_root.join(DLL_NAME);
+    if !target.exists() {
+        log.step(format!("{DLL_NAME} not present - nothing to remove"));
+        log.flush();
+        return Ok("CrackSteam is not installed.".to_string());
+    }
+
+    let was_running = crate::steam_local::is_steam_running();
+    if was_running {
+        log.step("closing Steam to unlock dwmapi.dll");
+        let _ = crate::steam_local::close_steam_gracefully(steam_root);
+    }
+
+    let removed = match remove_file_retry(&target) {
+        Ok(r) => r,
+        Err(e) => {
+            log.step(format!("FAILED: {e}"));
+            log.flush();
+            return Err(e);
         }
-    } else if removed > 0 {
-        format!("{output} ({removed} file(s) removed.)")
-    } else {
-        output
-    })
+    };
+    if removed {
+        log.step(format!("deleted {}", target.display()));
+    }
+
+    if was_running {
+        log.step("restarting Steam");
+        if let Err(e) = crate::steam_local::launch_steam(steam_root) {
+            log.step(format!("warning: couldn't restart Steam: {e}"));
+        }
+    }
+
+    log.flush();
+    Ok(format!("CrackSteam uninstalled ({DLL_NAME} removed)."))
 }
