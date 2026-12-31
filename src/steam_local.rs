@@ -534,6 +534,47 @@ pub fn is_maximized_hwnd(hwnd: isize) -> bool {
 }
 
 #[cfg(windows)]
+pub fn maximize_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
+    unsafe {
+        ShowWindow(hwnd as _, SW_MAXIMIZE);
+    }
+}
+
+#[cfg(windows)]
+pub fn set_dark_background_brush(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetClassLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+    }
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    // Win32 COLORREF is 0x00BBGGRR — obsidian #050507 matches theme::BG_MID.
+    const OBSIDIAN_BGR: u32 = 0x0007_0505;
+    unsafe {
+        let brush = CreateSolidBrush(OBSIDIAN_BGR);
+        if brush != 0 {
+            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn maximize_hwnd(_hwnd: isize) {}
+
+#[cfg(not(windows))]
+pub fn set_dark_background_brush(_hwnd: isize) {}
+
+#[cfg(windows)]
 pub fn toggle_maximize_hwnd(hwnd: isize) {
     if hwnd == 0 {
         return;

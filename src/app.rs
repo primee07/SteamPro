@@ -151,6 +151,7 @@ pub struct SteamBro {
     pub detail_shot_idx: usize,
 
     pub hwnd: isize,
+    initial_show_frames: u8,
 
     pub paws_adding_appid: Option<u64>,
     pub paws_removing_appid: Option<u64>,
@@ -246,6 +247,7 @@ impl SteamBro {
             details: HashMap::new(),
             detail_shot_idx: 0,
             hwnd: 0,
+            initial_show_frames: 0,
             paws_adding_appid: None,
             paws_removing_appid: None,
             paws_error: None,
@@ -1376,7 +1378,6 @@ impl SteamBro {
 impl App for SteamBro {
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         window.set_decorations(false);
-        window.set_maximized(true);
         #[cfg(windows)]
         {
             use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1384,6 +1385,8 @@ impl App for SteamBro {
                 && let RawWindowHandle::Win32(h) = handle.as_raw()
             {
                 self.hwnd = h.hwnd.get();
+                // Replace Win32's default white window brush so the HWND can never flash white.
+                steam_local::set_dark_background_brush(self.hwnd);
             }
         }
     }
@@ -1424,6 +1427,17 @@ impl App for SteamBro {
             }
         };
         theme::set_lean(ctx, lean);
+
+        // Keep the window hidden until the first dark frame has actually been rendered,
+        // then maximize & show it without any white Win32 flash.
+        if self.initial_show_frames < 2 {
+            self.initial_show_frames += 1;
+            ctx.request_repaint();
+            if self.initial_show_frames == 2 {
+                steam_local::maximize_hwnd(self.hwnd);
+                ctx.show_window();
+            }
+        }
 
         let events = self.net.as_ref().map(|n| n.poll()).unwrap_or_default();
         for ev in events {
