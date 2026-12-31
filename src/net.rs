@@ -113,6 +113,9 @@ pub enum Event {
         result: Result<Option<crate::selfupdate::AvailableUpdate>, String>,
         manual: bool,
     },
+    UpdateRestarting {
+        version: String,
+    },
     UpdateApplyFailed {
         error: String,
     },
@@ -538,7 +541,9 @@ pub fn spawn_discord_presence(net: &Net, user_id: String) {
 pub fn spawn_apply_update(net: &Net, update: crate::selfupdate::AvailableUpdate) {
     net.api(move |em| {
         // only returns on failure - success replaces this process entirely.
-        if let Err(error) = crate::selfupdate::download_and_apply(&update) {
+        if let Err(error) = crate::selfupdate::download_and_apply(&update, |version| {
+            em.emit(Event::UpdateRestarting { version: version.to_string() });
+        }) {
             em.emit(Event::UpdateApplyFailed { error });
         }
     });

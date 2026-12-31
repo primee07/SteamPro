@@ -3,7 +3,6 @@
 //! Crack Steam loader files live on - a new app build just means a new tag
 //! with a SteamBro.exe asset attached, nothing extra to stand up.
 
-use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -11,8 +10,6 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 const RELEASES_API: &str = "https://api.github.com/repos/AroseEditor/hammer/releases/latest";
 
@@ -67,9 +64,11 @@ pub fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
     }
 }
 
-/// Downloads the new exe, stages a relaunch script next to the current one, then
-/// exits this process so the script can replace it. Never returns on success.
-pub fn download_and_apply(update: &AvailableUpdate) -> Result<(), String> {
+/// Downloads the new exe, stages a silent PowerShell relaunch command, calls
+/// `before_restart` so the UI can show a notification, waits briefly so the
+/// user sees it, then exits so the updater swaps the exe and restarts.
+/// Never returns on success.
+pub fn download_and_apply(update: &AvailableUpdate, before_restart: impl FnOnce(&str)) -> Result<(), String> {
     const MIN_EXE_BYTES: usize = 4 * 1024 * 1024;
     let bytes = crate::http::get(&update.download_url, 120, 64 * 1024 * 1024)
         .or_else(|e| crate::http::get_via_curl(&update.download_url, 120, 64 * 1024 * 1024).map_err(|c| format!("{e}; curl.exe: {c}")))
@@ -83,52 +82,48 @@ pub fn download_and_apply(update: &AvailableUpdate) -> Result<(), String> {
     let new_exe = dir.join("SteamBro_update_new.exe");
     std::fs::write(&new_exe, &bytes).map_err(|e| format!("couldn't stage the update: {e}"))?;
 
-    let script = write_relaunch_script(dir, &current_exe, &new_exe)?;
-    spawn_detached_script(&script)?;
+    before_restart(&update.version);
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+
+    spawn_silent_updater(&current_exe, &new_exe)?;
 
     std::process::exit(0);
 }
 
 #[cfg(windows)]
-fn write_relaunch_script(dir: &std::path::Path, current_exe: &std::path::Path, new_exe: &std::path::Path) -> Result<PathBuf, String> {
-    let script = dir.join("steambro_update.bat");
-    let content = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set \"TARGET={}\"\r\n\
-         set \"STAGED={}\"\r\n\
-         :wait\r\n\
-         del /f /q \"%TARGET%\" >nul 2>&1\r\n\
-         if exist \"%TARGET%\" (\r\n\
-         \ttimeout /t 1 /nobreak >nul\r\n\
-         \tgoto wait\r\n\
-         )\r\n\
-         move /y \"%STAGED%\" \"%TARGET%\" >nul\r\n\
-         start \"\" \"%TARGET%\"\r\n\
-         del \"%~f0\"\r\n",
-        current_exe.display(),
-        new_exe.display(),
-    );
-    std::fs::write(&script, content).map_err(|e| format!("couldn't write the update script: {e}"))?;
-    Ok(script)
-}
+fn spawn_silent_updater(current_exe: &std::path::Path, new_exe: &std::path::Path) -> Result<(), String> {
+    // Pass paths through environment variables so special characters in folder
+    // names never break quoting. CREATE_NO_WINDOW alone (no DETACHED_PROCESS)
+    // keeps the PowerShell process completely invisible with zero flash.
+    let ps_script = "\
+        $t = $env:STEAMBRO_TARGET; \
+        $s = $env:STEAMBRO_STAGED; \
+        for ($i = 0; $i -lt 60; $i++) { \
+            try { Move-Item -LiteralPath $s -Destination $t -Force -ErrorAction Stop; break } \
+            catch { Start-Sleep -Milliseconds 500 } \
+        } \
+        if (Test-Path -LiteralPath $t) { Start-Process -FilePath $t }";
 
-#[cfg(not(windows))]
-fn write_relaunch_script(_dir: &std::path::Path, _current_exe: &std::path::Path, _new_exe: &std::path::Path) -> Result<PathBuf, String> {
-    Err("self-update is only supported on Windows".to_string())
-}
-
-#[cfg(windows)]
-fn spawn_detached_script(script: &std::path::Path) -> Result<(), String> {
-    Command::new("cmd.exe")
-        .args(["/C", &script.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
+        .env("STEAMBRO_TARGET", current_exe)
+        .env("STEAMBRO_STAGED", new_exe)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("couldn't launch the update script: {e}"))?;
+        .map_err(|e| format!("couldn't launch silent updater: {e}"))?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn spawn_detached_script(_script: &std::path::Path) -> Result<(), String> {
+fn spawn_silent_updater(_current_exe: &std::path::Path, _new_exe: &std::path::Path) -> Result<(), String> {
     Err("self-update is only supported on Windows".to_string())
 }

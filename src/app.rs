@@ -1339,7 +1339,10 @@ impl SteamBro {
                 self.update_checking = false;
                 match result {
                     Ok(Some(update)) => {
-                        ctx.toast(Some(Icon::Download), format!("Updating to v{}…", update.version));
+                        ctx.toast(
+                            Some(Icon::Download),
+                            format!("Update found — downloading v{} silently…", update.version),
+                        );
                         if let Some(net) = &self.net {
                             net::spawn_apply_update(net, update);
                         }
@@ -1355,6 +1358,12 @@ impl SteamBro {
                         }
                     }
                 }
+            }
+            Event::UpdateRestarting { version } => {
+                ctx.toast(
+                    Some(Icon::Download),
+                    format!("Updating SteamBro to v{version} — restarting automatically…"),
+                );
             }
             Event::UpdateApplyFailed { error } => {
                 ctx.toast(Some(Icon::Warning), format!("Update failed: {error}"));
