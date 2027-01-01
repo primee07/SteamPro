@@ -575,6 +575,123 @@ pub fn maximize_hwnd(_hwnd: isize) {}
 pub fn set_dark_background_brush(_hwnd: isize) {}
 
 #[cfg(windows)]
+pub fn pick_manual_add_files() -> Vec<PathBuf> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_custom_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *mut c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> =
+        "Game Files (*.zip;*.lua;*.manifest)\0*.zip;*.lua;*.manifest\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title: Vec<u16> = "Select .zip, .lua, or .manifest files\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 65_536];
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: null_mut(),
+        h_instance: null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: null_mut(),
+        n_max_custom_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_ALLOWMULTISELECT
+            | OFN_PATHMUSTEXIST
+            | OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_EXPLORER,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: null(),
+        l_cust_data: 0,
+        lpfn_hook: null_mut(),
+        lp_template_name: null(),
+        pv_reserved: null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < file_buf.len() {
+        let len = file_buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(0);
+        if len == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&file_buf[start..start + len]));
+        start += len + 1;
+    }
+
+    match parts.as_slice() {
+        [] => Vec::new(),
+        [single] => vec![PathBuf::from(single)],
+        [dir, rest @ ..] => {
+            let base = PathBuf::from(dir);
+            rest.iter().map(|f| base.join(f)).collect()
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_manual_add_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 pub fn toggle_maximize_hwnd(hwnd: isize) {
     if hwnd == 0 {
         return;

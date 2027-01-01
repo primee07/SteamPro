@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,19 +18,30 @@ const DLL_NAME: &str = "dwmapi.dll";
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DLL_BYTES: usize = 128 * 1024 * 1024;
 
-// Legacy cleanup only (silent during uninstall, never shown in UI).
+// Legacy cleanup only (silent during install/uninstall, never shown in UI).
 #[cfg(windows)]
 const LEGACY_IFEO_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\steam.exe";
 #[cfg(windows)]
 const LEGACY_FILES: [&str; 3] = ["SLSLoader.exe", "SLSPayload.dll", "updates.yaml"];
 
-pub const INSTALL_TOTAL_STEPS: u8 = 2;
+// OpenSteamTool proxy/config files that conflict with dwmapi.dll if left behind.
+const OPENSTEAMTOOL_FILES: [&str; 6] = [
+    "OpenSteamTool.dll",
+    "opensteamtool.toml",
+    "opensteamtool.log",
+    "opensteamtool.json",
+    "opensteamtool.yaml",
+    "xinput1_4.dll",
+];
+
+pub const INSTALL_TOTAL_STEPS: u8 = 3;
 
 struct ReleaseAsset {
     tag: String,
     name: String,
     url: String,
+    size: Option<u64>,
     sha256: Option<String>,
 }
 
@@ -98,6 +110,40 @@ fn remove_legacy_install(steam_root: &Path, log: &mut crate::applog::AddLog) {
 #[cfg(not(windows))]
 fn remove_legacy_install(_steam_root: &Path, _log: &mut crate::applog::AddLog) {}
 
+fn remove_opensteamtool_files(steam_root: &Path, log: &mut crate::applog::AddLog) {
+    if !steam_root.is_dir() {
+        return;
+    }
+    for name in OPENSTEAMTOOL_FILES {
+        let p = steam_root.join(name);
+        if p.exists() {
+            match remove_file_retry(&p) {
+                Ok(true) => log.step(format!("deleted conflicting file {}", p.display())),
+                Ok(false) => {}
+                Err(e) => log.step(format!("warning: {e}")),
+            }
+        }
+    }
+    // Also remove any other stray `opensteamtool*` files in the Steam root folder.
+    if let Ok(entries) = fs::read_dir(steam_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.to_ascii_lowercase().starts_with("opensteamtool") {
+                    match remove_file_retry(&p) {
+                        Ok(true) => log.step(format!("deleted conflicting file {}", p.display())),
+                        Ok(false) => {}
+                        Err(e) => log.step(format!("warning: {e}")),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Crack Steam is installed when `dwmapi.dll` is present in the Steam folder
 /// (or a legacy install still exists so the user can cleanly uninstall it).
 pub fn is_installed(steam_root: &Path) -> bool {
@@ -121,10 +167,33 @@ fn fetch_json(url: &str, log: &mut crate::applog::AddLog) -> Result<Value, Strin
         .map_err(|e| format!("invalid GitHub releases JSON response: {e}"))
 }
 
-fn fetch_bytes(url: &str, name: &str, log: &mut crate::applog::AddLog) -> Result<Vec<u8>, String> {
-    match crate::http::get_with_headers(url, "SteamBro", &[], 120, MAX_DLL_BYTES) {
+fn fetch_bytes_with_progress(
+    url: &str,
+    name: &str,
+    known_size: Option<u64>,
+    cancel: &AtomicBool,
+    log: &mut crate::applog::AddLog,
+    mut on_chunk: impl FnMut(usize, Option<usize>),
+) -> Result<Vec<u8>, String> {
+    let mut last_emit = std::time::Instant::now();
+    let mut cb = |read: usize, total: Option<usize>| -> bool {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let eff_total = total.or_else(|| known_size.map(|s| s as usize)).filter(|&n| n > 0);
+        if last_emit.elapsed() >= Duration::from_millis(80) || eff_total.is_some_and(|t| read >= t) {
+            on_chunk(read, eff_total);
+            last_emit = std::time::Instant::now();
+        }
+        true
+    };
+    match crate::http::get_with_progress(url, "SteamBro", &[], 120, MAX_DLL_BYTES, &mut cb) {
         Ok(b) => Ok(b),
+        Err(e) if e == "cancelled" => Err("Installation cancelled.".to_string()),
         Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Installation cancelled.".to_string());
+            }
             log.step(format!("WinHTTP couldn't fetch {name} ({e}) - retrying via curl.exe"));
             crate::http::get_via_curl(url, 120, MAX_DLL_BYTES)
                 .map_err(|c| format!("couldn't download {name}: WinHTTP: {e}; curl.exe: {c}"))
@@ -168,6 +237,7 @@ fn resolve_latest_asset(log: &mut crate::applog::AddLog) -> Result<ReleaseAsset,
         .to_string();
 
     // Verify against GitHub's auto-computed digest when present (no hardcoded hash needed).
+    let size = asset.get("size").and_then(Value::as_u64).filter(|&n| n > 0);
     let sha256 = asset
         .get("digest")
         .and_then(Value::as_str)
@@ -180,6 +250,7 @@ fn resolve_latest_asset(log: &mut crate::applog::AddLog) -> Result<ReleaseAsset,
         tag,
         name,
         url,
+        size,
         sha256,
     })
 }
@@ -230,7 +301,11 @@ fn remove_file_retry(path: &Path) -> Result<bool, String> {
     ))
 }
 
-pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<String, String> {
+pub fn install(
+    steam_root: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u8, f32, &str),
+) -> Result<String, String> {
     let mut log = crate::applog::AddLog::for_task("cracksteam dwmapi install");
     log.step(format!("steam root: {}", steam_root.display()));
     if !steam_root.is_dir() {
@@ -240,25 +315,114 @@ pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<
         return Err(msg);
     }
 
-    progress(1, "Checking & downloading latest dwmapi.dll…");
+    let is_cancelled = || cancel.load(Ordering::Relaxed);
+    let was_running = crate::steam_local::is_steam_running();
+    let restart_if_needed = |was: bool, log: &mut crate::applog::AddLog| {
+        if was {
+            log.step("restarting Steam");
+            if let Err(e) = crate::steam_local::launch_steam(steam_root) {
+                log.step(format!("warning: couldn't restart Steam: {e}"));
+            }
+        }
+    };
+
+    if is_cancelled() {
+        log.step("cancelled before start");
+        log.flush();
+        return Err("Installation cancelled.".to_string());
+    }
+
+    // Close Steam first if it's open, before downloading or touching files.
+    progress(
+        1,
+        0.06,
+        if was_running {
+            "Closing Steam before installing…"
+        } else {
+            "Preparing Steam folder…"
+        },
+    );
+    if was_running {
+        log.step("closing Steam before applying CrackSteam");
+        let _ = crate::steam_local::close_steam_gracefully(steam_root);
+    }
+
+    if is_cancelled() {
+        log.step("cancelled after closing Steam");
+        restart_if_needed(was_running, &mut log);
+        log.flush();
+        return Err("Installation cancelled.".to_string());
+    }
+
+    progress(2, 0.12, "Checking latest CrackSteam release…");
     let asset = match resolve_latest_asset(&mut log) {
         Ok(a) => a,
         Err(e) => {
             log.step(format!("FAILED: {e}"));
+            restart_if_needed(was_running, &mut log);
             log.flush();
             return Err(e);
         }
     };
 
-    let bytes = match fetch_bytes(&asset.url, &asset.name, &mut log) {
+    if is_cancelled() {
+        log.step("cancelled before downloading dwmapi.dll");
+        restart_if_needed(was_running, &mut log);
+        log.flush();
+        return Err("Installation cancelled.".to_string());
+    }
+
+    let start_label = match asset.size {
+        Some(total) => format!(
+            "Downloading {} ({})… 0.0 / {:.1} MB (0%)",
+            asset.name,
+            asset.tag,
+            total as f64 / (1024.0 * 1024.0)
+        ),
+        None => format!("Downloading {} ({})…", asset.name, asset.tag),
+    };
+    progress(2, 0.15, &start_label);
+
+    let tag_for_cb = asset.tag.clone();
+    let name_for_cb = asset.name.clone();
+    let bytes = match fetch_bytes_with_progress(
+        &asset.url,
+        &asset.name,
+        asset.size,
+        cancel,
+        &mut log,
+        |read, total| {
+            let dl_mb = read as f64 / (1024.0 * 1024.0);
+            if let Some(t) = total.filter(|&n| n > 0) {
+                let frac = (read as f32 / t as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as u32;
+                let tot_mb = t as f64 / (1024.0 * 1024.0);
+                let lbl = format!(
+                    "Downloading {name_for_cb} ({tag_for_cb})… {dl_mb:.1} / {tot_mb:.1} MB ({pct}%)"
+                );
+                progress(2, 0.15 + 0.60 * frac, &lbl);
+            } else {
+                let lbl = format!("Downloading {name_for_cb} ({tag_for_cb})… {dl_mb:.1} MB");
+                progress(2, 0.45, &lbl);
+            }
+        },
+    ) {
         Ok(b) => b,
         Err(e) => {
             log.step(format!("FAILED: {e}"));
+            restart_if_needed(was_running, &mut log);
             log.flush();
             return Err(e);
         }
     };
+    if is_cancelled() {
+        log.step("cancelled after downloading dwmapi.dll");
+        restart_if_needed(was_running, &mut log);
+        log.flush();
+        return Err("Installation cancelled.".to_string());
+    }
     if let Some(expected) = &asset.sha256 {
+        progress(2, 0.77, &format!("Verifying {} integrity…", asset.name));
         let got = crate::sha256::hex_digest(&bytes);
         if !got.eq_ignore_ascii_case(expected) {
             let msg = format!(
@@ -266,6 +430,7 @@ pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<
                 asset.name, expected
             );
             log.step(format!("FAILED: {msg}"));
+            restart_if_needed(was_running, &mut log);
             log.flush();
             return Err(msg);
         }
@@ -274,30 +439,65 @@ pub fn install(steam_root: &Path, mut progress: impl FnMut(u8, &str)) -> Result<
         log.step(format!("{} downloaded ({} bytes)", asset.name, bytes.len()));
     }
 
-    progress(2, &format!("Installing {} into Steam folder…", asset.tag));
-    let was_running = crate::steam_local::is_steam_running();
-    if was_running {
-        log.step("closing Steam to unlock dwmapi.dll");
-        let _ = crate::steam_local::close_steam_gracefully(steam_root);
+    progress(3, 0.80, "Removing conflicting files & installing dwmapi.dll…");
+    remove_opensteamtool_files(steam_root, &mut log);
+    if has_legacy_install() {
+        remove_legacy_install(steam_root, &mut log);
+    }
+
+    if is_cancelled() {
+        log.step("cancelled before writing dwmapi.dll");
+        restart_if_needed(was_running, &mut log);
+        log.flush();
+        return Err("Installation cancelled.".to_string());
     }
 
     let dest = steam_root.join(DLL_NAME);
     if let Err(e) = write_file_retry(&dest, &bytes) {
         log.step(format!("FAILED: {e}"));
+        restart_if_needed(was_running, &mut log);
         log.flush();
         return Err(e);
     }
     log.step(format!("installed {}", dest.display()));
 
-    if was_running {
-        log.step("restarting Steam");
-        if let Err(e) = crate::steam_local::launch_steam(steam_root) {
-            log.step(format!("warning: couldn't restart Steam: {e}"));
+    progress(3, 0.86, "Syncing stplug-in games to config.yaml…");
+    let synced = match crate::paws_config::sync_stplug_in_native(
+        steam_root,
+        cancel,
+        &mut log,
+        &mut |done, total| {
+            let frac = if total > 0 { done as f32 / total as f32 } else { 1.0 };
+            let lbl = format!("Syncing stplug-in games to config.yaml… ({done}/{total})");
+            progress(3, 0.86 + 0.10 * frac, &lbl);
+        },
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            log.step(format!("stplug-in sync note: {e}"));
+            if is_cancelled() {
+                restart_if_needed(was_running, &mut log);
+                log.flush();
+                return Err(e);
+            }
+            0
         }
+    };
+
+    if was_running {
+        progress(3, 0.98, "Restarting Steam…");
     }
+    restart_if_needed(was_running, &mut log);
 
     log.flush();
-    Ok(format!("CrackSteam {} installed ({DLL_NAME}).", asset.tag))
+    if synced > 0 {
+        Ok(format!(
+            "CrackSteam {} installed ({DLL_NAME}) & synced {synced} stplug-in game(s).",
+            asset.tag
+        ))
+    } else {
+        Ok(format!("CrackSteam {} installed ({DLL_NAME}).", asset.tag))
+    }
 }
 
 pub fn uninstall(steam_root: &Path) -> Result<String, String> {
@@ -337,11 +537,13 @@ pub fn uninstall(steam_root: &Path) -> Result<String, String> {
         if removed {
             log.step(format!("deleted {}", target.display()));
         }
-        // Silently clean up any leftover legacy install as well.
+        // Silently clean up any leftover OpenSteamTool / legacy files as well.
+        remove_opensteamtool_files(steam_root, &mut log);
         if has_legacy {
             remove_legacy_install(steam_root, &mut log);
         }
     } else {
+        remove_opensteamtool_files(steam_root, &mut log);
         remove_legacy_install(steam_root, &mut log);
     }
 

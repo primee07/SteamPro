@@ -934,7 +934,7 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
     let menu_x = 18.0;
     let menu_y = TOPBAR_H + 6.0 - (1.0 - pop) * 10.0;
     let menu_w = 224.0;
-    let menu_h = 222.0;
+    let menu_h = 260.0;
     let base_r = rect(menu_x, menu_y, menu_w, menu_h);
     let menu_r = Rect::from_center_size(base_r.center(), base_r.size() * (0.95 + 0.05 * pop));
 
@@ -1024,6 +1024,23 @@ pub fn brand_menu(app: &mut SteamBro, ctx: &mut Context) {
             store::PerfMode::Off => store::PerfMode::Auto,
         };
         app.state.save();
+    }
+    y += 38.0;
+
+    if menu_row(
+        &mut ui,
+        "bm-manual-add",
+        rect(inner_x, y, inner_w, 34.0),
+        "Manual Add Game",
+        Some(Icon::Plus),
+        false,
+        pop,
+        interactive,
+    ) {
+        app.manual_add_open = true;
+        app.manual_add_result = None;
+        app.profile_menu_open = false;
+        close = true;
     }
     y += 38.0;
 
@@ -1722,7 +1739,13 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
 
     let total = net::CRACKSTEAM_TOTAL_STEPS as f32;
     let target_frac = if show_bar {
-        (app.cracksteam_step as f32 / total).clamp(0.0, 1.0)
+        if done {
+            1.0
+        } else if app.cracksteam_progress > 0.0 {
+            app.cracksteam_progress.clamp(0.0, 1.0)
+        } else {
+            (app.cracksteam_step as f32 / total).clamp(0.0, 1.0)
+        }
     } else {
         0.0
     };
@@ -1797,7 +1820,11 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
 
     if interactive {
         let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
-        if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() && !app.cracksteam_busy {
+        if widgets::glass_button(&mut ui, "csm-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, true).clicked() {
+            if app.cracksteam_busy {
+                app.cancel_cracksteam_install();
+                return;
+            }
             close = true;
         }
 
@@ -1810,6 +1837,12 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
             if widgets::glass_button(&mut ui, "csm-start", start_r, "Start", Some(Icon::Flash), BtnVariant::Primary, 8.0, true).clicked() {
                 app.start_cracksteam_install();
             }
+        } else if app.cracksteam_busy {
+            let cancel_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
+            if widgets::glass_button(&mut ui, "csm-cancel-busy", cancel_r, "Cancel", None, BtnVariant::Ghost, 8.0, true).clicked() {
+                app.cancel_cracksteam_install();
+                return;
+            }
         } else if done {
             let ok_r = rect(card_r.max.x - 20.0 - 82.0, card_r.max.y - 16.0 - 34.0, 82.0, 34.0);
             if widgets::glass_button(&mut ui, "csm-ok", ok_r, "Close", None, BtnVariant::Primary, 8.0, true).clicked() {
@@ -1821,6 +1854,194 @@ pub fn cracksteam_modal(app: &mut SteamBro, ctx: &mut Context) {
     if close {
         app.cracksteam_open = false;
         app.cracksteam_result = None;
+    }
+}
+
+pub fn manual_add_modal(app: &mut SteamBro, ctx: &mut Context) {
+    let pop = ctx.animate_bool(Id::new("mam-pop"), app.manual_add_open, Tuning::SMOOTH);
+    if !app.manual_add_open && pop <= 0.005 {
+        return;
+    }
+    let interactive = app.manual_add_open;
+    let screen = ctx.screen;
+    let layer = ctx.layer(Id::new("mam-layer"), Order::Modal);
+    let mut ui = Ui::new(ctx, layer, Id::new("mam-ui"), screen);
+    ui.spacing = 0.0;
+
+    let mut close = false;
+    if interactive {
+        let scrim = ui.interact(ui.make_id("mam-scrim"), screen, Sense::Click);
+        close = scrim.clicked() && !app.manual_add_busy;
+    }
+    ui.painter().fill(screen, 0.0, Color::rgba(0.0, 0.0, 0.0, 0.70 * pop));
+
+    let card_w = 404.0;
+    let card_h = 244.0;
+    let card_r = {
+        let base = Rect::from_center_size(
+            screen.center() + vec2(0.0, (1.0 - pop) * 14.0),
+            vec2(card_w, card_h),
+        );
+        Rect::from_center_size(base.center(), base.size() * (0.94 + 0.06 * pop))
+    };
+    let _ = ui.glass(Id::new("mam-glass"), card_r, Corner::Radius(13.0), theme::PANEL, true);
+    if interactive {
+        let _ = ui.interact(ui.make_id("mam-block"), card_r, Sense::Hover);
+    }
+
+    let title_l = ui.layout_text("Manual Add Game", &TextStyle::new(14.0).weight(Weight::Bold));
+    let sub_l = ui.layout_text(
+        "Select .zip, .lua, and .manifest files together.",
+        &TextStyle::new(11.5).wrap(card_w - 40.0),
+    );
+    let drop_r = rect(card_r.min.x + 18.0, card_r.min.y + 82.0, card_w - 36.0, 96.0);
+    let logo_img = widgets::brand_logo_id(ui.ctx);
+    {
+        let mut p = ui.painter();
+        p.opacity = pop;
+        p.gradient(
+            card_r,
+            Corner::Radius(13.0),
+            Color::rgba(0.055, 0.055, 0.064, 0.94),
+            Color::rgba(0.022, 0.022, 0.028, 0.97),
+            vec2(0.0, 1.0),
+        );
+        p.fill(
+            rect(card_r.min.x + 16.0, card_r.min.y + 1.2, (card_r.width() - 32.0).max(0.0), 1.0),
+            Corner::Radius(0.5),
+            Color::white(0.14),
+        );
+        p.stroke(card_r.shrink(0.5), Corner::Radius(13.0), 1.0, Color::white(0.15));
+
+        let logo_r = rect(card_r.min.x + 20.0, card_r.min.y + 15.0, 22.0, 22.0);
+        widgets::paint_logo(&mut p, logo_r, logo_img);
+        p.text(vec2(logo_r.max.x + 10.0, logo_r.center().y - title_l.size.y * 0.5), &title_l, theme::TEXT_WHITE);
+        p.fill(rect(card_r.min.x + 20.0, card_r.min.y + 50.0, card_w - 40.0, 1.0), 0.0, theme::HAIRLINE);
+        p.text(vec2(card_r.min.x + 20.0, card_r.min.y + 60.0), &sub_l, theme::TEXT_DIM);
+
+        p.fill(drop_r, Corner::Radius(10.0), Color::rgba(0.03, 0.03, 0.036, 0.85));
+        p.stroke(drop_r.shrink(0.5), Corner::Radius(10.0), 1.0, Color::white(0.11));
+    }
+
+    let list_r = rect(drop_r.min.x + 10.0, drop_r.min.y + 8.0, drop_r.width() - 20.0, drop_r.height() - 16.0);
+    ui.in_rect("mam-files-box", list_r, |ui| {
+        if app.manual_add_files.is_empty() {
+            let msg = match &app.manual_add_result {
+                Some(Ok(ok)) => ok.as_str(),
+                Some(Err(err)) => err.as_str(),
+                None => "Click Select Files below to choose\n.zip, .lua, or .manifest files.",
+            };
+            let color = match &app.manual_add_result {
+                Some(Ok(_)) => theme::SALE_BRIGHT,
+                Some(Err(_)) => theme::DANGER_BRIGHT,
+                None => theme::TEXT_DIM,
+            };
+            let l = ui.layout_text(msg, &TextStyle::new(12.0).wrap(list_r.width() - 8.0));
+            let r = ui.allocate(vec2(list_r.width(), l.size.y));
+            let mut p = ui.painter();
+            p.opacity = pop;
+            p.text(vec2(list_r.center().x - l.size.x * 0.5, list_r.center().y - l.size.y * 0.5), &l, color);
+            let _ = r;
+        } else {
+            ScrollArea::new()
+                .id("mam-files-scroll")
+                .insets(0.0, 2.0)
+                .bar_inset(0.0)
+                .show(ui, |ui| {
+                    ui.spacing = 4.0;
+                    for (idx, path) in app.manual_add_files.iter().enumerate() {
+                        let row_w = ui.available_width();
+                        let rr = ui.allocate(vec2(row_w, 24.0));
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("file")
+                            .to_ascii_uppercase();
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("unknown");
+                        let bl = ui.layout_text(&ext, &TextStyle::new(9.5).weight(Weight::Bold));
+                        let truncated_name = widgets::truncate(
+                            ui.ctx,
+                            name,
+                            11.5,
+                            Weight::Medium,
+                            (row_w - 86.0).max(40.0),
+                        );
+                        let nl = ui.layout_text(
+                            &truncated_name,
+                            &TextStyle::new(11.5).weight(Weight::Medium),
+                        );
+                        let mut p = ui.painter();
+                        p.opacity = pop;
+                        p.fill(rr, Corner::Radius(6.0), Color::white(0.04));
+                        let bw = widgets::paint_pill(
+                            &mut p,
+                            rr.min.x + 6.0,
+                            rr.center().y - 8.5,
+                            17.0,
+                            &bl,
+                            6.0,
+                            Corner::Radius(4.0),
+                            Color::white(0.08),
+                            Color::white(0.14),
+                            theme::TEXT_WHITE,
+                        );
+                        p.text(
+                            vec2(rr.min.x + 12.0 + bw, rr.center().y - nl.size.y * 0.5),
+                            &nl,
+                            theme::TEXT_SOFT,
+                        );
+                        let _ = idx;
+                    }
+                });
+        }
+    });
+
+    if interactive {
+        let xr = rect(card_r.max.x - 18.0 - 24.0, card_r.min.y + 14.0, 24.0, 24.0);
+        if widgets::glass_button(&mut ui, "mam-x", xr, "", Some(Icon::Close), BtnVariant::UtilIcon, 6.0, !app.manual_add_busy).clicked() {
+            close = true;
+        }
+
+        let sel_r = rect(card_r.min.x + 20.0, card_r.max.y - 16.0 - 34.0, 110.0, 34.0);
+        if widgets::glass_button(&mut ui, "mam-select", sel_r, "Select Files", Some(Icon::Plus), BtnVariant::Ghost, 8.0, !app.manual_add_busy).clicked() {
+            let picked = crate::steam_local::pick_manual_add_files();
+            if !picked.is_empty() {
+                app.push_manual_add_files(picked);
+                app.manual_add_result = None;
+            }
+        }
+
+        if !app.manual_add_files.is_empty() && !app.manual_add_busy {
+            let clr_r = rect(sel_r.max.x + 8.0, sel_r.min.y, 70.0, 34.0);
+            if widgets::glass_button(&mut ui, "mam-clear", clr_r, "Clear", None, BtnVariant::Ghost, 8.0, true).clicked() {
+                app.manual_add_files.clear();
+                app.manual_add_result = None;
+            }
+        }
+
+        let add_r = rect(card_r.max.x - 20.0 - 112.0, sel_r.min.y, 112.0, 34.0);
+        let add_lbl = if app.manual_add_busy { "Adding…" } else { "Add Games" };
+        if widgets::glass_button(
+            &mut ui,
+            "mam-add",
+            add_r,
+            add_lbl,
+            Some(Icon::Check),
+            BtnVariant::Primary,
+            8.0,
+            !app.manual_add_busy && !app.manual_add_files.is_empty(),
+        )
+        .clicked()
+        {
+            app.start_manual_add();
+        }
+    }
+
+    if close {
+        app.manual_add_open = false;
     }
 }
 

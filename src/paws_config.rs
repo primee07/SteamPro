@@ -952,6 +952,413 @@ pub fn add_bundle_native(
     Ok(format!("Added ({added} config entries, {copied} manifest file(s))."))
 }
 
+/// Scans `<steam_root>\config\stplug-in\*.lua` and adds decryption keys +
+/// manifest IDs (+ app entries) for any games not yet present in `config.yaml`
+/// in a single batched pass.
+pub fn sync_stplug_in_native(
+    steam_root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    log: &mut crate::applog::AddLog,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, String> {
+    let plugin_dir = steam_root.join("config").join("stplug-in");
+    if !plugin_dir.is_dir() {
+        log.step(format!("stplug-in folder not found at {} - skipping", plugin_dir.display()));
+        return Ok(0);
+    }
+
+    let mut lua_files: Vec<PathBuf> = fs::read_dir(&plugin_dir)
+        .map_err(|e| format!("couldn't read {}: {e}", plugin_dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+        })
+        .collect();
+    lua_files.sort();
+    if lua_files.is_empty() {
+        log.step("no .lua files in stplug-in - skipping");
+        return Ok(0);
+    }
+
+    let paths = ensure_config_paths()?;
+    let build_keys = crate::sls_build::build_keys(steam_root);
+    let package_capable = build_keys.contains(&"AdditionalPackageApps");
+
+    let mut file_lines: Vec<(PathBuf, Vec<String>, bool)> = Vec::with_capacity(paths.len());
+    let mut existing_ids = std::collections::HashSet::new();
+    for p in paths {
+        let lines = read_lines(&p).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        for section in ["AdditionalApps", "AdditionalPackageApps", "AppIds"] {
+            if let Some(h) = section_header_index(&lines, section) {
+                let end = block_end(&lines, h);
+                for l in &lines[h + 1..end.min(lines.len())] {
+                    let t = l.trim_start();
+                    if let Some(rest) = t.strip_prefix('-') {
+                        if let Ok(id) = rest.trim().split('#').next().unwrap_or("").trim().parse::<u64>() {
+                            existing_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        file_lines.push((p, lines, false));
+    }
+
+    let total = lua_files.len();
+    let mut synced_games = 0usize;
+    let mut all_vdf_depots: Vec<(String, String)> = Vec::new();
+
+    for (idx, lua_path) in lua_files.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Installation cancelled.".to_string());
+        }
+        on_progress(idx + 1, total);
+
+        let Ok(lua_text) = fs::read_to_string(lua_path) else {
+            continue;
+        };
+        let bundle = parse_lua(&lua_text);
+        if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
+            continue;
+        }
+
+        let stem_appid = lua_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let appid = stem_appid
+            .or_else(|| bundle.app_ids.first().copied())
+            .unwrap_or(0);
+        if appid == 0 || existing_ids.contains(&appid) {
+            continue;
+        }
+
+        let depot_ids: std::collections::HashSet<u64> = bundle
+            .manifest_ids
+            .keys()
+            .copied()
+            .chain(bundle.decryption_keys.keys().copied().filter(|id| *id != appid))
+            .collect();
+        let real_apps: Vec<u64> = if bundle.app_ids.is_empty() {
+            vec![appid]
+        } else {
+            bundle
+                .app_ids
+                .iter()
+                .copied()
+                .filter(|a| !depot_ids.contains(a) || *a == appid)
+                .collect()
+        };
+        let keep_depot_ids: std::collections::HashSet<u64> = bundle
+            .decryption_keys
+            .keys()
+            .chain(bundle.manifest_ids.keys())
+            .chain(real_apps.iter())
+            .copied()
+            .chain(std::iter::once(appid))
+            .collect();
+
+        let raw_name = bundle.names.get(&appid).cloned().unwrap_or_default();
+        let game_name = resolve_real_game_name(appid, &raw_name, Some(steam_root));
+
+        for (_, lines, dirty) in &mut file_lines {
+            let (added, _, _) = apply_bundle_to_lines(
+                lines,
+                appid,
+                &game_name,
+                &bundle,
+                &real_apps,
+                &keep_depot_ids,
+                package_capable,
+            );
+            if added > 0 {
+                *dirty = true;
+            }
+        }
+        for (d, k) in &bundle.decryption_keys {
+            all_vdf_depots.push((d.to_string(), k.clone()));
+        }
+        existing_ids.insert(appid);
+        synced_games += 1;
+        log.step(format!(
+            "stplug-in synced appid {appid} ({game_name}): {} key(s), {} manifest(s)",
+            bundle.decryption_keys.len(),
+            bundle.manifest_ids.len()
+        ));
+    }
+
+    for (path, lines, dirty) in file_lines {
+        if dirty {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+        }
+    }
+    if !all_vdf_depots.is_empty() {
+        match crate::vdf::inject_depot_keys(steam_root, &all_vdf_depots) {
+            Ok((inj, ver)) => log.step(format!("stplug-in config.vdf: {inj} key(s) injected, {ver} verified")),
+            Err(e) => log.step(format!("stplug-in config.vdf warning: {e}")),
+        }
+    }
+    Ok(synced_games)
+}
+
+/// Processes manually dropped/selected `.zip`, `.lua`, and `.manifest` files
+/// together: extracts `.zip` archives, parses every `.lua` file, writes entries
+/// into `config.yaml`, copies `.manifest` files into Steam's `depotcache`, and
+/// injects decryption keys into `config.vdf`.
+pub fn add_manual_files_native(
+    files: &[PathBuf],
+    steam_root: Option<&Path>,
+) -> Result<String, String> {
+    let mut log = crate::applog::AddLog::for_task("manual add game");
+    let work = std::env::temp_dir().join(format!(
+        "steambro_manual_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&work);
+
+    let mut lua_files: Vec<PathBuf> = Vec::new();
+    let mut manifest_files: Vec<PathBuf> = Vec::new();
+
+    for (idx, path) in files.iter().enumerate() {
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "zip" => {
+                let sub = work.join(format!("zip_{idx}"));
+                crate::sevenzip::extract_zip(path, &sub)?;
+                lua_files.extend(crate::sevenzip::find_files_by_ext(&sub, "lua"));
+                manifest_files.extend(crate::sevenzip::find_files_by_ext(&sub, "manifest"));
+            }
+            "lua" => lua_files.push(path.clone()),
+            "manifest" => manifest_files.push(path.clone()),
+            _ => {}
+        }
+    }
+
+    if lua_files.is_empty() && manifest_files.is_empty() {
+        let _ = fs::remove_dir_all(&work);
+        return Err("No .lua, .manifest, or valid .zip game files found.".to_string());
+    }
+
+    let paths = ensure_config_paths()?;
+    let build_keys = steam_root.map(crate::sls_build::build_keys).unwrap_or_default();
+    let package_capable = build_keys.contains(&"AdditionalPackageApps");
+
+    let mut file_lines: Vec<(PathBuf, Vec<String>, bool)> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let lines = read_lines(&p).map_err(|e| format!("couldn't read config.yaml: {e}"))?;
+        file_lines.push((p, lines, false));
+    }
+
+    let mut games_processed = 0usize;
+    let mut total_entries = 0usize;
+    let mut all_vdf_depots: Vec<(String, String)> = Vec::new();
+
+    for lua_path in &lua_files {
+        let Ok(lua_text) = fs::read_to_string(lua_path) else {
+            continue;
+        };
+        let bundle = parse_lua(&lua_text);
+        if bundle.app_ids.is_empty() && bundle.decryption_keys.is_empty() {
+            continue;
+        }
+        let stem_appid = lua_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let appid = stem_appid
+            .or_else(|| bundle.app_ids.first().copied())
+            .unwrap_or(0);
+        if appid == 0 {
+            continue;
+        }
+
+        let depot_ids: std::collections::HashSet<u64> = bundle
+            .manifest_ids
+            .keys()
+            .copied()
+            .chain(bundle.decryption_keys.keys().copied().filter(|id| *id != appid))
+            .collect();
+        let real_apps: Vec<u64> = if bundle.app_ids.is_empty() {
+            vec![appid]
+        } else {
+            bundle
+                .app_ids
+                .iter()
+                .copied()
+                .filter(|a| !depot_ids.contains(a) || *a == appid)
+                .collect()
+        };
+        let keep_depot_ids: std::collections::HashSet<u64> = bundle
+            .decryption_keys
+            .keys()
+            .chain(bundle.manifest_ids.keys())
+            .chain(real_apps.iter())
+            .copied()
+            .chain(std::iter::once(appid))
+            .collect();
+
+        let raw_name = bundle.names.get(&appid).cloned().unwrap_or_default();
+        let game_name = resolve_real_game_name(appid, &raw_name, steam_root);
+
+        for (_, lines, dirty) in &mut file_lines {
+            let (added, _, _) = apply_bundle_to_lines(
+                lines,
+                appid,
+                &game_name,
+                &bundle,
+                &real_apps,
+                &keep_depot_ids,
+                package_capable,
+            );
+            total_entries += added;
+            if added > 0 {
+                *dirty = true;
+            }
+        }
+        for (d, k) in &bundle.decryption_keys {
+            all_vdf_depots.push((d.to_string(), k.clone()));
+        }
+        games_processed += 1;
+        log.step(format!(
+            "manual add appid {appid} ({game_name}): {} key(s), {} manifest(s)",
+            bundle.decryption_keys.len(),
+            bundle.manifest_ids.len()
+        ));
+    }
+
+    for (path, lines, dirty) in file_lines {
+        if dirty {
+            write_lines(&path, &lines).map_err(|e| format!("couldn't write config.yaml: {e}"))?;
+        }
+    }
+
+    let mut copied_manifests = 0usize;
+    if let Some(root) = steam_root.filter(|r| r.is_dir()) {
+        for src in &manifest_files {
+            if let Some(fname) = src.file_name().and_then(|n| n.to_str()) {
+                let target_name = if let Some((d, m)) = parse_manifest_filename(fname) {
+                    format!("{d}_{m}.manifest")
+                } else {
+                    fname.to_string()
+                };
+                let mut ok_once = false;
+                for dir in [root.join("depotcache"), root.join("config").join("depotcache")] {
+                    if fs::create_dir_all(&dir).is_ok()
+                        && fs::copy(src, dir.join(&target_name)).is_ok()
+                    {
+                        ok_once = true;
+                    }
+                }
+                if ok_once {
+                    copied_manifests += 1;
+                }
+            }
+        }
+        if !all_vdf_depots.is_empty() {
+            let _ = crate::vdf::inject_depot_keys(root, &all_vdf_depots);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&work);
+    log.flush();
+    Ok(format!(
+        "Processed {games_processed} Lua game(s) ({total_entries} new config entries, {copied_manifests} manifest(s))."
+    ))
+}
+
+/// Resolves a human-readable Steam title for `appid` when the Lua file had no
+/// `-- Game Name` comment: checks local `appmanifest_<appid>.acf` first, then
+/// Steam Store's lightweight `appdetails?filters=basic` API.
+pub fn resolve_real_game_name(appid: u64, candidate: &str, steam_root: Option<&Path>) -> String {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("App ") {
+        return trimmed.to_string();
+    }
+    if let Some(root) = steam_root {
+        for apps_dir in collect_library_dirs(root) {
+            let acf = apps_dir.join(format!("appmanifest_{appid}.acf"));
+            if let Ok(text) = fs::read_to_string(acf)
+                && let Some(n) = parse_acf_value(&text, "name")
+                && !n.is_empty()
+            {
+                return n;
+            }
+        }
+    }
+    if let Some(n) = fetch_steam_store_name(appid) {
+        return n;
+    }
+    format!("App {appid}")
+}
+
+fn fetch_steam_store_name(appid: u64) -> Option<String> {
+    let url = format!("https://store.steampowered.com/api/appdetails?appids={appid}&filters=basic");
+    let bytes = crate::http::get(&url, 6, 256 * 1024).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let entry = json.get(appid.to_string())?;
+    if !entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    entry
+        .get("data")
+        .and_then(|d| d.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Replaces `# App <id>` placeholder comments in `config.yaml` with real game
+/// names for any resolved `(appid, name)` pairs.
+pub fn update_config_game_names(resolved: &[(u64, String)]) {
+    if resolved.is_empty() {
+        return;
+    }
+    let map: std::collections::HashMap<u64, &str> = resolved
+        .iter()
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect();
+    for path in find_all_config_paths() {
+        let Ok(mut lines) = read_lines(&path) else { continue };
+        let mut changed = false;
+        for section in ["AdditionalApps", "AdditionalPackageApps"] {
+            let Some(header) = section_header_index(&lines, section) else { continue };
+            let slice_end = block_end(&lines, header).min(lines.len());
+            for line in &mut lines[header + 1..slice_end] {
+                let Some(rest) = line.trim_start().strip_prefix('-') else { continue };
+                let mut parts = rest.splitn(2, '#');
+                let id_str = parts.next().unwrap_or("").trim();
+                let Ok(id) = id_str.parse::<u64>() else { continue };
+                let comment = parts.next().map(str::trim).unwrap_or("");
+                if (comment.is_empty() || comment.starts_with("App "))
+                    && let Some(&real_name) = map.get(&id)
+                {
+                    *line = format!("  - {id} # {real_name}");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = write_lines(&path, &lines);
+        }
+    }
+}
+
 fn remove_id_from_list(lines: &mut Vec<String>, section: &str, id: u64) -> u64 {
     let Some(header) = section_header_index(lines, section) else { return 0 };
     let end = block_end(lines, header);

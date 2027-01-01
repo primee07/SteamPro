@@ -50,7 +50,7 @@ pub struct Gpu {
 impl Gpu {
     pub fn instance() -> wgpu::Instance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
+        desc.backends = wgpu::Backends::all();
         if cfg!(not(debug_assertions)) {
             desc.flags = wgpu::InstanceFlags::empty();
         }
@@ -62,15 +62,30 @@ impl Gpu {
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
     ) -> Result<Self, String> {
+        let pref = if low_power {
+            wgpu::PowerPreference::LowPower
+        } else {
+            wgpu::PowerPreference::HighPerformance
+        };
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: if low_power {
-                wgpu::PowerPreference::LowPower
-            } else {
-                wgpu::PowerPreference::HighPerformance
-            },
+            power_preference: pref,
             compatible_surface: surface,
             ..Default::default()
         }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: surface,
+                ..Default::default()
+            }))
+        })
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: surface,
+                force_fallback_adapter: true,
+            }))
+        })
         .map_err(|e| format!("no graphics adapter: {e}"))?;
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

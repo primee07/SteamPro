@@ -60,9 +60,29 @@ fn main() {
         ..Options::default()
     };
     if let Err(e) = rust_glass::run(options, SteamBro::new()) {
-        eprintln!("SteamBro failed to start: {e}");
+        let log_dir = crate::store::data_dir().join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::write(log_dir.join("startup-error.log"), format!("{e}\n"));
+        show_startup_error(&e);
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+fn show_startup_error(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let text: Vec<u16> = format!("SteamBro could not start:\n\n{msg}\0")
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "SteamBro Startup Error\0".encode_utf16().collect();
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error(msg: &str) {
+    eprintln!("SteamBro failed to start: {msg}");
 }
 
 

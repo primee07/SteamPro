@@ -14,7 +14,7 @@ use crate::store;
 use crate::theme;
 use crate::ui;
 
-pub const APP_VERSION: &str = "1.1.7";
+pub const APP_VERSION: &str = "1.1.8";
 pub const HERO_W: u32 = 1280;
 pub const CAPSULE_W: u32 = 520;
 pub const THUMB_W: u32 = 640;
@@ -91,9 +91,16 @@ pub struct SteamBro {
     pub cracksteam_open: bool,
     pub cracksteam_busy: bool,
     pub cracksteam_step: u8,
+    pub cracksteam_progress: f32,
     pub cracksteam_label: String,
     pub cracksteam_result: Option<Result<String, String>>,
     pub cracksteam_uninstalling: bool,
+    cracksteam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub manual_add_open: bool,
+    pub manual_add_busy: bool,
+    pub manual_add_files: Vec<std::path::PathBuf>,
+    pub manual_add_result: Option<Result<String, String>>,
+    library_name_pending: std::collections::HashSet<u64>,
     pub fixing_content_encrypted: bool,
     pub fixing_error54: bool,
     pub donating_keys: bool,
@@ -192,9 +199,16 @@ impl SteamBro {
             cracksteam_open: false,
             cracksteam_busy: false,
             cracksteam_step: 0,
+            cracksteam_progress: 0.0,
             cracksteam_label: String::new(),
             cracksteam_result: None,
             cracksteam_uninstalling: false,
+            cracksteam_cancel: None,
+            manual_add_open: false,
+            manual_add_busy: false,
+            manual_add_files: Vec::new(),
+            manual_add_result: None,
+            library_name_pending: std::collections::HashSet::new(),
             fixing_content_encrypted: false,
             fixing_error54: false,
             donating_keys: false,
@@ -682,7 +696,17 @@ impl SteamBro {
         if !valid {
             self.library_selected = games.first().map(|g| g.appid);
         }
+        let missing_names: Vec<u64> = games
+            .iter()
+            .filter(|g| g.name.starts_with("App ") && self.library_name_pending.insert(g.appid))
+            .map(|g| g.appid)
+            .collect();
         self.library_games = games;
+        if !missing_names.is_empty()
+            && let Some(net) = &self.net
+        {
+            net::spawn_resolve_library_names(net, missing_names, self.steam_path());
+        }
     }
 
     pub fn launch_library_game(&mut self, ctx: &mut Context, appid: u64, installed: bool) {
@@ -850,14 +874,29 @@ impl SteamBro {
         if self.cracksteam_busy {
             return;
         }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cracksteam_open = true;
         self.cracksteam_busy = true;
         self.cracksteam_step = 0;
+        self.cracksteam_progress = 0.0;
         self.cracksteam_label = "Starting…".to_string();
         self.cracksteam_result = None;
+        self.cracksteam_cancel = Some(std::sync::Arc::clone(&cancel));
         if let Some(net) = &self.net {
-            net::spawn_cracksteam_install(net, self.steam_path());
+            net::spawn_cracksteam_install(net, self.steam_path(), cancel);
         }
+    }
+
+    pub fn cancel_cracksteam_install(&mut self) {
+        if let Some(flag) = self.cracksteam_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.cracksteam_busy = false;
+        self.cracksteam_step = 0;
+        self.cracksteam_progress = 0.0;
+        self.cracksteam_label.clear();
+        self.cracksteam_result = None;
+        self.cracksteam_open = false;
     }
 
     pub fn uninstall_cracksteam(&mut self, ctx: &mut Context) {
@@ -869,6 +908,35 @@ impl SteamBro {
             net::spawn_cracksteam_uninstall(net, self.steam_path());
         }
         ctx.toast(Some(Icon::Trash), "Uninstalling Crack Steam…".to_string());
+    }
+
+    pub fn start_manual_add(&mut self) {
+        if self.manual_add_busy || self.manual_add_files.is_empty() {
+            return;
+        }
+        self.manual_add_busy = true;
+        self.manual_add_result = None;
+        let files = self.manual_add_files.clone();
+        if let Some(net) = &self.net {
+            net::spawn_manual_add(net, files, self.steam_path());
+        } else {
+            self.manual_add_busy = false;
+        }
+    }
+
+    pub fn push_manual_add_files(&mut self, incoming: Vec<std::path::PathBuf>) {
+        for p in incoming {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "zip" | "lua" | "manifest")
+                && !self.manual_add_files.iter().any(|existing| existing == &p)
+            {
+                self.manual_add_files.push(p);
+            }
+        }
     }
 
     pub fn fix_content_encrypted(&mut self, ctx: &mut Context) {
@@ -1267,20 +1335,28 @@ impl SteamBro {
                 self.profile_avatar_pending.remove(&steamid64);
                 self.profile_avatar_urls.insert(steamid64, result);
             }
-            Event::CrackSteamProgress { step, label } => {
-                self.cracksteam_step = step;
-                self.cracksteam_label = label;
+            Event::CrackSteamProgress { step, progress, label } => {
+                if self.cracksteam_busy && self.cracksteam_cancel.is_some() {
+                    self.cracksteam_step = step;
+                    self.cracksteam_progress = progress.clamp(0.0, 1.0);
+                    self.cracksteam_label = label;
+                }
             }
             Event::CrackSteamFinished { result } => {
+                let was_active = self.cracksteam_cancel.take().is_some();
+                self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
+                self.refresh_steam_status();
+                if !was_active {
+                    return;
+                }
                 self.cracksteam_busy = false;
                 self.cracksteam_step = net::CRACKSTEAM_TOTAL_STEPS;
+                self.cracksteam_progress = 1.0;
                 match &result {
                     Ok(msg) => self.cracksteam_label = msg.clone(),
                     Err(e) => self.cracksteam_label = e.clone(),
                 }
                 self.cracksteam_result = Some(result);
-                self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
-                self.refresh_steam_status();
             }
             Event::CrackSteamUninstallFinished { result } => {
                 self.cracksteam_uninstalling = false;
@@ -1290,6 +1366,28 @@ impl SteamBro {
                 }
                 self.cracksteam_installed = crate::crackproxy::is_installed(&self.steam_path());
                 self.refresh_steam_status();
+            }
+            Event::ManualAddFinished { result } => {
+                self.manual_add_busy = false;
+                self.manual_add_result = Some(result.clone());
+                match result {
+                    Ok(msg) => {
+                        ctx.toast(Some(Icon::Check), msg);
+                        self.manual_add_files.clear();
+                        self.paws_status_cache.clear();
+                        self.paws_status_pending.clear();
+                        self.refresh_library();
+                    }
+                    Err(e) => ctx.toast(Some(Icon::Warning), e),
+                }
+            }
+            Event::LibraryNamesResolved { names } => {
+                for (appid, real_name) in names {
+                    self.library_name_pending.remove(&appid);
+                    if let Some(g) = self.library_games.iter_mut().find(|g| g.appid == appid) {
+                        g.name = real_name;
+                    }
+                }
             }
             Event::ContentEncryptedFixed { result } => {
                 self.fixing_content_encrypted = false;
@@ -1526,6 +1624,7 @@ impl App for SteamBro {
         ui::topbar::brand_menu(self, ctx);
         ui::topbar::profile_menu(self, ctx);
         ui::topbar::cracksteam_modal(self, ctx);
+        ui::topbar::manual_add_modal(self, ctx);
         ui::topbar::api_key_modal(self, ctx);
         ui::settings::settings_modal(self, ctx);
         if self.lightbox.is_some() {

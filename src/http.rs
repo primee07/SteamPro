@@ -21,6 +21,28 @@ pub fn get_with_headers(
     imp::request("GET", url, user_agent, extra_headers, None, timeout_secs, max_bytes)
 }
 
+/// Streams a GET request, invoking `on_progress(bytes_read, total_bytes)` on each
+/// chunk. Returning `false` from `on_progress` aborts the download immediately.
+pub fn get_with_progress(
+    url: &str,
+    user_agent: &str,
+    extra_headers: &[(&str, &str)],
+    timeout_secs: u32,
+    max_bytes: usize,
+    on_progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+) -> Result<Vec<u8>, String> {
+    imp::request_streaming(
+        "GET",
+        url,
+        user_agent,
+        extra_headers,
+        None,
+        timeout_secs,
+        max_bytes,
+        on_progress,
+    )
+}
+
 /// Performs a POST request with a body and extra `(name, value)` headers.
 pub fn post_with_headers(
     url: &str,
@@ -186,15 +208,60 @@ mod imp {
         max_bytes: usize,
         capture_headers: &[&str],
     ) -> Result<(Vec<u8>, HashMap<String, String>), String> {
-        // automatic proxy detection (WPAD) can hang well past any timeout on a machine running a
-        // VPN/proxy client (e.g. Cloudflare WARP) - confirmed on this exact machine: a plain curl
-        // to the same URL (no proxy auto-detection at all) completed in seconds while this path
-        // returned OS error 12002 even with a 120s timeout. one retry with proxy detection turned
-        // off entirely recovers that case without needing a real proxy to go unconfigured.
-        match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers) {
+        let mut noop = |_: usize, _: Option<usize>| true;
+        request_capturing_impl(
+            verb_str,
+            url,
+            user_agent,
+            extra_headers,
+            body,
+            timeout_secs,
+            max_bytes,
+            capture_headers,
+            &mut noop,
+        )
+    }
+
+    pub fn request_streaming(
+        verb_str: &str,
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u32,
+        max_bytes: usize,
+        on_progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+    ) -> Result<Vec<u8>, String> {
+        request_capturing_impl(
+            verb_str,
+            url,
+            user_agent,
+            extra_headers,
+            body,
+            timeout_secs,
+            max_bytes,
+            &[],
+            on_progress,
+        )
+        .map(|(b, _)| b)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_capturing_impl(
+        verb_str: &str,
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_secs: u32,
+        max_bytes: usize,
+        capture_headers: &[&str],
+        on_progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+    ) -> Result<(Vec<u8>, HashMap<String, String>), String> {
+        match request_with_access_type(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers, on_progress) {
             Ok(v) => Ok(v),
-            Err(e) if e.starts_with("HTTP ") => Err(e),
-            Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers),
+            Err(e) if e.starts_with("HTTP ") || e == "cancelled" => Err(e),
+            Err(_) => request_with_access_type(WINHTTP_ACCESS_TYPE_NO_PROXY, verb_str, url, user_agent, extra_headers, body, timeout_secs, max_bytes, capture_headers, on_progress),
         }
     }
 
@@ -231,6 +298,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request_with_access_type(
         access_type: u32,
         verb_str: &str,
@@ -241,6 +309,7 @@ mod imp {
         timeout_secs: u32,
         max_bytes: usize,
         capture_headers: &[&str],
+        on_progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
     ) -> Result<(Vec<u8>, HashMap<String, String>), String> {
         let (secure, host, port, path) = parse_url(url)?;
         let timeout_ms = timeout_secs.saturating_mul(1000).min(i32::MAX as u32) as i32;
@@ -331,8 +400,11 @@ mod imp {
                 &mut status_len,
                 std::ptr::null_mut(),
             );
-            let mut out: Vec<u8> = Vec::new();
-            let mut chunk = vec![0u8; 32 * 1024];
+            let total_len: Option<usize> = query_header(request.0, "Content-Length")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0);
+            let mut out: Vec<u8> = Vec::with_capacity(total_len.unwrap_or(0).min(64 * 1024 * 1024));
+            let mut chunk = vec![0u8; 64 * 1024];
             loop {
                 let mut read: u32 = 0;
                 let ok = WinHttpReadData(
@@ -350,6 +422,9 @@ mod imp {
                 out.extend_from_slice(&chunk[..read as usize]);
                 if out.len() > max_bytes {
                     return Err("response too large".into());
+                }
+                if !on_progress(out.len(), total_len) {
+                    return Err("cancelled".into());
                 }
             }
             // a non-2xx response's body often carries the real, specific error (an api's own json
@@ -432,6 +507,19 @@ mod imp {
         _max_bytes: usize,
         _capture_headers: &[&str],
     ) -> Result<(Vec<u8>, std::collections::HashMap<String, String>), String> {
+        Err("this build only supports Windows (WinHTTP)".into())
+    }
+
+    pub fn request_streaming(
+        _verb_str: &str,
+        _url: &str,
+        _user_agent: &str,
+        _extra_headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
+        _timeout_secs: u32,
+        _max_bytes: usize,
+        _on_progress: &mut dyn FnMut(usize, Option<usize>) -> bool,
+    ) -> Result<Vec<u8>, String> {
         Err("this build only supports Windows (WinHTTP)".into())
     }
 

@@ -86,6 +86,7 @@ pub enum Event {
     },
     CrackSteamProgress {
         step: u8,
+        progress: f32,
         label: String,
     },
     CrackSteamFinished {
@@ -93,6 +94,12 @@ pub enum Event {
     },
     CrackSteamUninstallFinished {
         result: Result<String, String>,
+    },
+    ManualAddFinished {
+        result: Result<String, String>,
+    },
+    LibraryNamesResolved {
+        names: Vec<(u64, String)>,
     },
     ContentEncryptedFixed {
         result: Result<usize, String>,
@@ -442,10 +449,18 @@ pub fn spawn_check_steam(net: &Net) {
     });
 }
 
-pub fn spawn_cracksteam_install(net: &Net, steam_root: std::path::PathBuf) {
+pub fn spawn_cracksteam_install(
+    net: &Net,
+    steam_root: std::path::PathBuf,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
     net.api(move |em| {
-        let result = crate::crackproxy::install(&steam_root, |step, label| {
-            em.emit(Event::CrackSteamProgress { step, label: label.to_string() });
+        let result = crate::crackproxy::install(&steam_root, &cancel, |step, progress, label| {
+            em.emit(Event::CrackSteamProgress {
+                step,
+                progress,
+                label: label.to_string(),
+            });
         });
         em.emit(Event::CrackSteamFinished { result });
     });
@@ -455,6 +470,39 @@ pub fn spawn_cracksteam_uninstall(net: &Net, steam_root: std::path::PathBuf) {
     net.api(move |em| {
         let result = crate::crackproxy::uninstall(&steam_root);
         em.emit(Event::CrackSteamUninstallFinished { result });
+    });
+}
+
+pub fn spawn_manual_add(
+    net: &Net,
+    files: Vec<std::path::PathBuf>,
+    steam_root: std::path::PathBuf,
+) {
+    net.api(move |em| {
+        let root = steam_root.is_dir().then_some(steam_root.as_path());
+        let result = crate::paws_config::add_manual_files_native(&files, root);
+        em.emit(Event::ManualAddFinished { result });
+    });
+}
+
+pub fn spawn_resolve_library_names(
+    net: &Net,
+    appids: Vec<u64>,
+    steam_root: std::path::PathBuf,
+) {
+    net.api(move |em| {
+        let root = steam_root.is_dir().then_some(steam_root.as_path());
+        let mut resolved = Vec::new();
+        for appid in appids {
+            let name = crate::paws_config::resolve_real_game_name(appid, "", root);
+            if !name.starts_with("App ") {
+                resolved.push((appid, name));
+            }
+        }
+        if !resolved.is_empty() {
+            crate::paws_config::update_config_game_names(&resolved);
+            em.emit(Event::LibraryNamesResolved { names: resolved });
+        }
     });
 }
 
